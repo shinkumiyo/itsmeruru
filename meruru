@@ -14,7 +14,7 @@ CADDY_BIN="$MERURU_HOME/bin/caddy"
 CADDY_DIR="$MERURU_HOME/caddy"
 CADDY_SERVICE=/etc/systemd/system/meruru-caddy.service
 COMMAND_DIR=/usr/local/bin
-MERURU_VERSION=1.0.17
+MERURU_VERSION=1.0.18
 UPDATE_URL=https://raw.githubusercontent.com/shinkumiyo/itsmeruru/main/meruru
 LEGACY_HOME=/etc/sbx
 LEGACY_SERVICE=/etc/systemd/system/sbx.service
@@ -222,7 +222,7 @@ check_commit() { # node file is already staged; delete it if merged config is in
   local f=$1 err n m active=0 ws=0 rollback_failed=0 recovery
   n=$(basename "$f" .json); m="$META/$n.meta"
   systemctl is-active --quiet meruru.service && active=1
-  err=$(mktemp)
+  err=$(mktemp) || { die '无法创建临时校验文件。'; return 1; }
   if ! { check_node_pair "$n" && "$MERURU_BIN" check -c "$MAIN" -C "$CONF"; } 2>"$err"; then
     echo -e "${RED}sing-box validation failed; change rolled back:${OFF}"; cat "$err"; rm -f "$f" "$err" "$m" "$MERURU_HOME/certs/$n.crt" "$MERURU_HOME/certs/$n.key"; return 1
   fi
@@ -483,7 +483,9 @@ test_sni() { # Three TCP samples (median) gate first, then strict TLS/HTTP scree
   SNI_LAST_RTT=; SNI_LAST_IP=; SNI_LAST_TLS_MS=; SNI_LAST_CHAIN=; SNI_LAST_REDIRECT=; [[ "$d" =~ ^[A-Za-z0-9.-]+$ ]] || return 1
   ip=$(getent ahostsv4 "$d" 2>/dev/null | awk 'NR==1{print $1}'); [ -n "$ip" ] || { echo '  DNS 解析失败'; return 1; }
   [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || { echo '  DNS 返回的 IPv4 格式无效'; return 1; }
-  hdr=$(mktemp); tls=$(mktemp); cert=$(mktemp)
+  hdr=$(mktemp) || { echo '  无法创建临时文件'; return 1; }
+  tls=$(mktemp) || { rm -f "$hdr"; echo '  无法创建临时文件'; return 1; }
+  cert=$(mktemp) || { rm -f "$hdr" "$tls"; echo '  无法创建临时文件'; return 1; }
   # Three fast TCP handshakes via curl's %{time_connect} avoid counting shell startup overhead.
   local t_sec curl_rc
   for sample in 1 2 3; do
@@ -604,6 +606,15 @@ sni_cn_reachability() { # 0: absent from the maintained mainland-China block lis
 sni_cn_list_valid() { # Reject truncated or error responses; no claim that a list proves reachability.
   [ -s "$1" ] && awk 'BEGIN{n=0} /^[A-Za-z0-9][A-Za-z0-9.-]*\.[A-Za-z][A-Za-z0-9-]*\r?$/ {n++} END {exit !(n>=1000)}' "$1"
 }
+sni_history_ensure() { # Self-heal corrupted history JSON without discarding a forensic copy.
+  local db="$MERURU_HOME/sni-history.json" bak
+  [ -e "$db" ] || return 0
+  if [ -s "$db" ] && jq -e 'type=="object"' "$db" >/dev/null 2>&1; then return 0; fi
+  bak="$MERURU_HOME/.sni-history.corrupt.$(date +%Y%m%d-%H%M%S)"
+  [ ! -s "$db" ] || cp -p "$db" "$bak" >/dev/null 2>&1 || true
+  printf '{}\n' >"$db" || return 1
+  echo "  提示：sni-history.json 已损坏，已备份至 $bak 并重建。" >&2
+}
 sni_history_record() { # Latest result + cumulative counts, bound to the probing server's location.
   local d=$1 source=$2 rc=$3 detail=$4 db="$MERURU_HOME/sni-history.json" tmp reason ttl now
   now=$(date +%s)
@@ -619,8 +630,9 @@ sni_history_record() { # Latest result + cumulative counts, bound to the probing
     *DNS*) reason=dns; ttl=3600;;
     *) reason=connect; ttl=1800;;
   esac
+  sni_history_ensure || return 1
   [ -s "$db" ] || printf '{}\n' >"$db"
-  tmp=$(mktemp)
+  tmp=$(mktemp) || return 1
   jq --arg d "$d" --arg src "$source" --arg reason "$reason" --arg detail "$detail" --arg scope "${SNI_SCAN_SCOPE:-manual}" --arg rtt "${SNI_LAST_RTT:-}" --arg tls_ms "${SNI_LAST_TLS_MS:-}" --arg chain "${SNI_LAST_CHAIN:-}" --arg redirect "${SNI_LAST_REDIRECT:-}" --argjson now "$now" --argjson ttl "$ttl" --argjson ok "$([ "$rc" = 0 ] && echo true || echo false)" '
     .[$d] = ((.[$d] // {passes:0,failures:0}) |
       .passes += (if $ok then 1 else 0 end) | .failures += (if $ok then 0 else 1 end) |
@@ -633,11 +645,35 @@ sni_history_record() { # Latest result + cumulative counts, bound to the probing
 }
 sni_cached_failure() {
   [ -s "$MERURU_HOME/sni-history.json" ] || return 1
+  sni_history_ensure || return 1
   jq -e --arg d "$1" --arg scope "${SNI_SCAN_SCOPE:-manual}" --argjson now "$(date +%s)" '.[$d] | .scope==$scope and .reason!="pass" and .retry_after>$now' "$MERURU_HOME/sni-history.json" >/dev/null 2>&1
 }
 sni_history_summary() {
   [ -s "$MERURU_HOME/sni-history.json" ] || return 0
+  sni_history_ensure || return 0
   jq -r --arg d "$1" '.[$d] | select(.!=null) | "    历史：通过 \(.passes) / 失败 \(.failures) · RTT \(.rtt_min // "—")–\(.rtt_max // "—") ms · 最近 \(.reason)" + (if (.passes+.failures)<3 then " · 样本不足" else "" end) + (if .tls_ms!=null or .chain_count!=null then "\n    最近 TLS 建连（单次，含 TCP）：\(.tls_ms // "—") ms · 服务端证书：\(.chain_count // "—") 张" else "" end) + (if .redirect!=null then "\n    \(.redirect)" else "" end)' "$MERURU_HOME/sni-history.json"
+}
+sni_archive_summary() {
+  [ -n "${SNI_ARCHIVE:-}" ] && [ -s "$SNI_ARCHIVE" ] || return 0
+  awk -F'\t' 'NR==1{next}
+    {r=$4; d=$5;
+     if(r=="pass"||r=="pass_untrusted") c["通过"]++;
+     else if(r=="cached") c["缓存跳过"]++;
+     else if(d ~ /屏蔽名单/) c["屏蔽名单"]++;
+     else if(d ~ /超过阈值/) c["RTT超时"]++;
+     else if(d ~ /不可用|无法取得|无法确认/) c["检查暂不可用"]++;
+     else if(d ~ /CDN|Cloudflare|未匹配该品牌/) c["CDN或归属未过"]++;
+     else if(d ~ /TLS|证书|条件未全满足/) c["TLS/H2/X25519"]++;
+     else if(d ~ /DNS/) c["DNS失败"]++;
+     else if(d ~ /TCP|HTTPS/) c["连接失败"]++;
+     else c["其他"]++;}
+    END {
+      out="";
+      split("通过 缓存跳过 RTT超时 连接失败 DNS失败 CDN或归属未过 TLS/H2/X25519 屏蔽名单 检查暂不可用 其他", keys, " ");
+      for(i=1;i<=10;i++) { k=keys[i]; if(c[k]>0) out=(out=="" ? k"="c[k] : out" · "k"="c[k]) }
+      if(out!="") print "  结果汇总：" out;
+    }' "$SNI_ARCHIVE"
+  echo "  扫描归档：$SNI_ARCHIVE"
 }
 sni_ip_in_prefixes() { # IPv4 membership; paths contain one canonical CIDR per line.
   local ip=$1 file=$2 a b c d num prefix bits net n1 n2 n3 n4 n mask
@@ -723,7 +759,8 @@ sni_probe() { # Explicit selection/revalidation always bypasses discovery's fail
   if [ "$rc" -eq 1 ]; then detail='  中国大陆屏蔽名单或已知 SNI 屏蔽域名命中，未加入候选'; rc=5
   elif [ "$rc" -eq 2 ]; then detail='  无法取得中国大陆可访问性名单，暂不使用并保留已有记录'; rc=8
   elif [ "$source" = popular-owned ] || [ "$source" = popular-verified ]; then
-    probe_log=$(mktemp); test_sni "$d" official >"$probe_log"; rc=$?; detail=$(<"$probe_log"); rm -f "$probe_log"
+    probe_log=$(mktemp) || { die '无法创建临时探测日志。'; return 9; }
+    test_sni "$d" official >"$probe_log"; rc=$?; detail=$(<"$probe_log"); rm -f "$probe_log"
     if [ "$rc" = 0 ]; then
       local owner_rc=0
       sni_hot_owner_check "$d" "$SNI_LAST_IP" || owner_rc=$?
@@ -735,7 +772,8 @@ sni_probe() { # Explicit selection/revalidation always bypasses discovery's fail
   无法取得或确认自有网络归属，本次不使用，保留已有记录";; esac
     fi
   else
-    probe_log=$(mktemp); test_sni "$d" >"$probe_log"; rc=$?; detail=$(<"$probe_log"); rm -f "$probe_log"
+    probe_log=$(mktemp) || { die '无法创建临时探测日志。'; return 9; }
+    test_sni "$d" >"$probe_log"; rc=$?; detail=$(<"$probe_log"); rm -f "$probe_log"
     if [ "$rc" = 0 ] && [ "$listed_risk" = 1 ] && [ "$source" = import ]; then
       local owner_rc=0
       sni_hot_owner_check "$d" "$SNI_LAST_IP" || owner_rc=$?
@@ -777,9 +815,10 @@ sni_domain_sane() { # conservative prefilter: match DNS labels so words like ess
 sni_recommended_rows() { # Sorted view only: keep the on-disk candidate schema unchanged.
   local db="$MERURU_HOME/sni-candidates.tsv" hist
   [ -s "$db" ] || return 0
-  hist=$(mktemp)
+  hist=$(mktemp) || return 1
   if [ -s "$MERURU_HOME/sni-history.json" ]; then
-    jq -r 'to_entries[] | [.key,.value.passes,.value.failures,(.value.rtt_min//0),(.value.rtt_max//0)] | @tsv' "$MERURU_HOME/sni-history.json" >"$hist"
+    sni_history_ensure >/dev/null 2>&1 || true
+    jq -r 'to_entries[] | [.key,.value.passes,.value.failures,(.value.rtt_min//0),(.value.rtt_max//0)] | @tsv' "$MERURU_HOME/sni-history.json" >"$hist" 2>/dev/null || : >"$hist"
   fi
   # Smoothed failure penalty (0–20 ms) + observed spread penalty (at most 5 ms).
   # Few measurements deliberately retain uncertainty rather than claiming 100% stability.
@@ -836,6 +875,32 @@ select_or_discover_sni() { # $1 category, $2 user-facing source name, $3 discove
   "$discover" || return 1
   select_candidate_sni "$category" || { die "检测完成后仍没有可用的${category}候选。可返回 12 → 3 直接粘贴自定义域名。"; return 1; }
 }
+verify_self_domain_tls() { # Local loopback check avoids NAT hairpin issues and waits for initial ACME issuance.
+  local d=$1 attempt hdr tls tls13 h2 x25519 diag
+  hdr=$(mktemp) || return 1
+  tls=$(mktemp) || { rm -f "$hdr"; return 1; }
+  echo "  验证本机自有域名 HTTPS（最多等待 6 次，用于兼容首次证书签发）…"
+  for attempt in 1 2 3 4 5 6; do
+    : >"$hdr"; : >"$tls"
+    LC_ALL=C curl -4 -sSI --http2 --tlsv1.3 --noproxy '*' --resolve "$d:443:127.0.0.1" --connect-timeout 2 --max-time 5 -o "$hdr" "https://$d/" 2>/dev/null || true
+    if grep -q '^HTTP/' "$hdr" 2>/dev/null &&
+       timeout 8 openssl s_client -connect 127.0.0.1:443 -servername "$d" -alpn h2 -tls1_3 -groups X25519 -verify_hostname "$d" -verify_return_error </dev/null >"$tls" 2>&1; then
+      grep -Eqi 'TLSv1\.3' "$tls" && tls13=是 || tls13=否
+      grep -Eqi 'ALPN protocol: h2' "$tls" && h2=是 || h2=否
+      grep -Eqi '(Server Temp Key:.*X25519|Peer Temp Key:.*X25519)' "$tls" && x25519=是 || x25519=否
+      if [ "$tls13" = 是 ] && [ "$h2" = 是 ] && [ "$x25519" = 是 ]; then
+        rm -f "$hdr" "$tls"
+        echo "  自有域名本地 HTTPS 验证通过（TLS1.3 / H2 / X25519）。"
+        return 0
+      fi
+    fi
+    [ "$attempt" = 6 ] || { echo "  第 $attempt / 6 次尚未就绪，3 秒后重试 …"; sleep 3; }
+  done
+  diag=$(grep -Ei '(error|verify return|alert|handshake|protocol|alpn|temp key|connect)' "$tls" | head -n 5)
+  rm -f "$hdr" "$tls"
+  [ -z "$diag" ] || { echo '  最近 TLS 诊断：' >&2; sed 's/^/    /' <<<"$diag" >&2; }
+  return 1
+}
 select_reality_sni() {
   local geo choice own_domain cn_rc owner_rc
   unset SNI_CF_FETCH_FAILED SNI_CN_FETCH_FAILED SNI_GOOGLE_OWNER_FAILED SNI_MS_OWNER_FAILED
@@ -864,7 +929,7 @@ select_reality_sni() {
        fi
        [ -n "$own_domain" ] || return 1
        DOMAIN=$own_domain
-       test_sni "$DOMAIN" official || { die '自有域名尚未通过 HTTPS 检测；请运行 journalctl -u meruru-caddy.service -n 80 --no-pager 查看证书日志，签发完成后重试。'; return 1; };;
+       verify_self_domain_tls "$DOMAIN" || { die '自有域名尚未通过本地 HTTPS 检测；请运行 journalctl -u meruru-caddy.service -n 80 --no-pager 查看证书日志，签发完成后重试。'; return 1; };;
     5) read -r -p 'SNI 域名：' DOMAIN
        DOMAIN=$(tr -d '[:space:]' <<<"${DOMAIN,,}"); DOMAIN=${DOMAIN%.}
        [[ "$DOMAIN" =~ ^[a-z0-9.-]+$ && "$DOMAIN" == *.* && "$DOMAIN" != *..* ]] || { die '域名格式无效，已取消创建。'; return 1; }
@@ -925,7 +990,8 @@ sni_institution_discovery() {
   sni_archive_begin cold-local || { die '无法创建扫描归档，未开始扫描。'; return 1; }
   SNI_SCAN_SCOPE="$city/$country"
   sni_normalize_db || { die '候选库标准化失败，未开始扫描。'; return 1; }
-  tmp=$(mktemp -d); seen="$tmp/seen"; touch "$seen"
+  tmp=$(mktemp -d) || { die '无法创建临时目录，未开始扫描。'; return 1; }
+  seen="$tmp/seen"; touch "$seen"
   snapshot="$tmp/previous"; [ ! -s "$MERURU_HOME/sni-candidates.tsv" ] || cp "$MERURU_HOME/sni-candidates.tsv" "$snapshot"
   if [ -s "$snapshot" ]; then
     echo '── 历史冷门候选复测 ──'
@@ -976,6 +1042,7 @@ sni_institution_discovery() {
   done
   rm -rf "$tmp"; unset SNI_SCAN_SCOPE; sni_sort_active
   echo "完成：实测 $tested，合格 $passed，跳过缓存失败 $cached。候选按 RTT 排序。"
+  sni_archive_summary
 }
 sni_hot_expand_official() { # Only exact approved vendor suffixes; no random rankings or IP scanning.
   local pool=$1 url body host
@@ -999,7 +1066,7 @@ sni_hot_discovery() { # Brand suffix plus official provider IP-range evidence re
   read -r -p '确认开始扫描？[Y/n] ' confirm || return 1; [[ -z "$confirm" || "$confirm" =~ ^[Yy]$ ]] || return; sni_archive_begin popular-owned || return 1
   scope_ip=$(public_ip 2>/dev/null) || scope_ip=unknown
   SNI_SCAN_SCOPE="popular/$scope_ip"
-  pool=$(mktemp)
+  pool=$(mktemp) || { die '无法创建临时候选文件。'; return 1; }
   passed_file=$(mktemp) || { rm -f "$pool"; return 1; }
   cat >"$pool" <<'EOF'
 www.microsoft.com	Microsoft 官方网站
@@ -1131,6 +1198,7 @@ EOF
     sni_history_summary "$host"
   done < <(sni_recommended_rows hot)
   rm -f "$passed_file"
+  sni_archive_summary
 }
 sni_import() {
   local raw host tested=0 passed=0 category confirm; local -a domains=()
@@ -1585,7 +1653,7 @@ delete_nodes_transaction() {
     die "删除未完成，已恢复原节点；备份：$backup"; return 1
   fi
   for n in "$@"; do rm -f "$MERURU_HOME/certs/$n.crt" "$MERURU_HOME/certs/$n.key"; done
-  RECOVERY_MODE=0
+  if can_exit_recovery; then RECOVERY_MODE=0; RECOVERY_REASON=; RECOVERY_DETAIL=; fi
   # Keep the configuration backup private and available for manual recovery.
   echo "  删除前配置备份：$backup"
 }
@@ -1667,10 +1735,18 @@ update_transaction() { # transaction_begin MUST be called before the caller edit
   transaction_end; echo -e "${GRN}节点已更新；原先停止的服务保持停止。${OFF}"
 }
 guard_verify() {
-  local m=$1 p domain
+  local m=$1 p domain log diag
   p=$(jq -r .guard_port "$m"); domain=$(jq -r .domain "$m")
   echo '  验证受保护的回落 TLS 连接 …'
-  timeout 12 openssl s_client -connect "127.0.0.1:$p" -servername "$domain" -tls1_3 -verify_hostname "$domain" -verify_return_error </dev/null >/dev/null 2>&1 || { die '回落 TLS 验证失败，无法保证节点可用。'; return 1; }
+  log=$(mktemp) || { die '无法创建临时验证日志。'; return 1; }
+  if ! timeout 12 openssl s_client -connect "127.0.0.1:$p" -servername "$domain" -tls1_3 -verify_hostname "$domain" -verify_return_error </dev/null >"$log" 2>&1; then
+    diag=$(grep -Ei '(error|verify return|alert|handshake|connect|refused|timed out|protocol)' "$log" | head -n 5)
+    [ -n "$diag" ] || diag=$(tail -n 5 "$log")
+    rm -f "$log"
+    [ -z "$diag" ] || { echo '  回落 TLS 诊断信息：' >&2; sed 's/^/    /' <<<"$diag" >&2; }
+    die '回落 TLS 验证失败，无法保证节点可用。'; return 1
+  fi
+  rm -f "$log"
 }
 guard_environment_safe() {
   local f n count
@@ -1882,12 +1958,8 @@ caddy_port_conflict() { # Ignore only TCP listeners owned by our running Caddy s
   [ -n "$listeners" ]
 }
 caddy_self_domain() {
-  local snapshot active=0 enabled=0 confirm backend proto p rollback_failed=0
+  local snapshot active=0 enabled=0 backend proto p rollback_failed=0
   CADDY_MUTATED=0
-  if [ -f "$CADDY_DIR/site/index.html" ] && ! grep -Fq '<title>微光 ·' "$CADDY_DIR/site/index.html"; then
-    read -r -p '已有自定义网页，继续配置并允许替换？[y/N] ' confirm
-    [[ "$confirm" =~ ^[Yy]$ ]] || return 1
-  fi
   snapshot=$(mktemp -d "$MERURU_HOME/.caddy-config-backup.XXXXXX") || return 1
   if [ -d "$CADDY_DIR" ]; then cp -a "$CADDY_DIR" "$snapshot/original" || { rm -rf "$snapshot"; return 1; }; fi
   [ ! -f "$CADDY_SERVICE" ] || cp -p "$CADDY_SERVICE" "$snapshot/service"
@@ -1944,15 +2016,28 @@ caddy_configure_inner() { # A real HTTPS site on :443 becomes a coherent Reality
     done
   fi
   caddy_port_conflict 80 && { die 'TCP 80 被 MERURU Caddy 以外的服务占用。'; return; }; caddy_port_conflict 443 && { die 'TCP 443 被 MERURU Caddy 以外的服务占用。'; return; }
-  resolved=$(getent ahostsv4 "$domain" 2>/dev/null | awk 'NR==1{print $1}'); public_raw=$(curl -4fsS --max-time 5 https://api.ipify.org 2>/dev/null || true)
-  [ -n "$resolved" ] && [ -n "$public_raw" ] && [ "$resolved" = "$public_raw" ] || { die "DNS A 记录尚未指向本机公网 IPv4（解析：${resolved:-无}；本机：${public_raw:-未知}）。"; return; }
+  resolved=$(getent ahostsv4 "$domain" 2>/dev/null | awk 'NR==1{print $1}')
+  public_raw=
+  local ip_ep
+  for ip_ep in https://api.ipify.org https://icanhazip.com https://ifconfig.me/ip; do
+    public_raw=$(curl -4fsS --connect-timeout 3 --max-time 5 "$ip_ep" 2>/dev/null | tr -d '[:space:]' || true)
+    if public_address_valid "$public_raw"; then break; fi
+    public_raw=
+  done
+  [ -n "$resolved" ] && [ -n "$public_raw" ] && [ "$resolved" = "$public_raw" ] || { die "DNS A 记录尚未指向本机公网 IPv4（解析：${resolved:-无}；本机：${public_raw:-未知}）。纯 IPv6 环境请确认网络支持 IPv4。"; return; }
   ui_section '站点内容'; ui_item 1 '微光 · 祝愿墙（默认，无需额外服务）'; ui_item 2 '反向代理到指定的 HTTPS 上游'
   read -r -p '选择 [1]：' mode || return 1; mode=${mode:-1}; upstream=
   if [ "$mode" = 2 ]; then
     read -r -p 'HTTPS 上游地址（例如 https://www.example.com，不带路径）：' upstream || return 1
     upstream=${upstream%/}
     [[ "$upstream" =~ ^https://[A-Za-z0-9.-]+(:[1-9][0-9]{0,4})?$ ]] || { die '仅接受不含路径、查询或凭据的 HTTPS 上游地址。'; return 1; }
-  elif [ "$mode" != 1 ]; then return 1; fi
+  elif [ "$mode" = 1 ]; then
+    if [ -f "$CADDY_DIR/site/index.html" ] && ! grep -Fq '<title>微光 ·' "$CADDY_DIR/site/index.html"; then
+      local confirm
+      read -r -p '已有自定义网页，继续配置并允许替换？[y/N] ' confirm || return 1
+      [[ "$confirm" =~ ^[Yy]$ ]] || return 1
+    fi
+  else return 1; fi
   read -r -p 'ACME 邮箱（可留空）：' email || return 1
   [[ -z "$email" || "$email" =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]] || { die '邮箱格式无效。'; return 1; }
   [ -x "$CADDY_BIN" ] || download_caddy || return
@@ -1993,7 +2078,7 @@ Wants=network-online.target
 Type=simple
 Environment=HOME=/root
 WorkingDirectory=$CADDY_DIR
-ExecStart=$CADDY_BIN run --environ --config $CADDY_DIR/Caddyfile --adapter caddyfile
+ExecStart=$CADDY_BIN run --config $CADDY_DIR/Caddyfile --adapter caddyfile
 ExecReload=$CADDY_BIN reload --config $CADDY_DIR/Caddyfile --adapter caddyfile
 Restart=on-failure
 RestartSec=3
@@ -2044,6 +2129,7 @@ diagnose_hy2() {
   if ss -H -lunp 2>/dev/null | grep -E "(:|\\])${p}[[:space:]]"; then :; else echo "UDP 监听：未发现基础端口 $p"; fi
   if [ -n "$hop" ]; then
     IFS=- read -r first last <<<"$hop"
+    [ -x "$HOP" ] && echo "跳跃脚本：$HOP（可执行）" || echo -e "跳跃脚本：${RED}缺失或不可执行（$HOP）${OFF}"
     for tool in iptables ip6tables; do
       command -v "$tool" >/dev/null || continue
       if "$tool" -t nat -C PREROUTING -p udp --dport "$range" -j REDIRECT --to-ports "$p" 2>/dev/null; then
@@ -2053,6 +2139,10 @@ diagnose_hy2() {
       else echo "$tool NAT：缺失  $hop → $p"; fi
     done
     if command -v ufw >/dev/null && LC_ALL=C ufw status 2>/dev/null | grep -q 'Status: active'; then LC_ALL=C ufw status | grep -E "${p}|${range}" || echo "UFW：未发现 $p 或 $hop 的可见放行规则"; fi
+    if command -v firewall-cmd >/dev/null && firewall-cmd --state >/dev/null 2>&1; then
+      firewall-cmd --query-port="$hop/udp" >/dev/null 2>&1 && echo "firewalld runtime：已放行 $hop/udp" || echo "firewalld runtime：未放行 $hop/udp"
+      firewall-cmd --permanent --query-port="$hop/udp" >/dev/null 2>&1 && echo "firewalld permanent：已放行 $hop/udp" || echo "firewalld permanent：未放行 $hop/udp"
+    fi
     echo -e "${YEL}注意：Mihomo 的 ports=$hop 会忽略基础 port=$p；云厂商安全组必须放行 UDP $hop（不仅是 $p）。${OFF}"
   fi
   echo '最近服务日志：'; journalctl -u meruru.service -n 20 --no-pager
@@ -2088,6 +2178,140 @@ service_follow_logs() {
   journalctl -u "$1" -n 20 -f --no-pager
   trap - INT
 }
+can_exit_recovery() {
+  [ -f "$MAIN" ] && [ -f "$SERVICE" ] && "$MERURU_BIN" check -c "$MAIN" -C "$CONF" >/dev/null 2>&1
+}
+repair_base_files() {
+  if [ -f "$MAIN" ] && [ -f "$SERVICE" ]; then
+    echo '  主配置和服务文件均已存在，未覆盖。'
+  else
+    write_base || { die '重建基础配置或服务文件失败。'; return 1; }
+    echo '  已补全缺失的主配置或服务文件（保留现有文件）。'
+  fi
+  if can_exit_recovery; then
+    RECOVERY_MODE=0; RECOVERY_REASON=; RECOVERY_DETAIL=
+    echo -e "  ${GRN}配置与服务文件校验通过，已退出恢复模式；可按需启动/重启服务。${OFF}"
+  else
+    RECOVERY_MODE=1
+    RECOVERY_REASON='基础文件已检查，但配置校验仍未通过。'
+    RECOVERY_DETAIL=$("$MERURU_BIN" check -c "$MAIN" -C "$CONF" 2>&1 | head -n 5 || true)
+    echo '  仍处于恢复模式：'
+    [ -z "$RECOVERY_DETAIL" ] || sed 's/^/    /' <<<"$RECOVERY_DETAIL"
+  fi
+}
+system_doctor() { # Read-only, redacted diagnostics safe to share when troubleshooting.
+  local ver c_state b_state m n type port hop guard_state own_domain cert_exp count size
+  ui_title '一键体检（已脱敏）'
+  echo "  版本：meruru $MERURU_VERSION  ·  恢复模式：$([ "${RECOVERY_MODE:-0}" = 1 ] && echo "是（${RECOVERY_REASON:-未知}）" || echo 否)"
+  ver=$("$MERURU_BIN" version 2>/dev/null | head -n 1 || echo 不可用)
+  echo "  sing-box：$ver"
+  echo "  服务 meruru：$(timeout 5 systemctl is-active meruru.service 2>/dev/null || echo 未知) / 开机：$(timeout 5 systemctl is-enabled meruru.service 2>/dev/null || echo 未配置)"
+  [ -f "$MAIN" ] && echo "  主配置：$MAIN（存在）" || echo -e "  主配置：${RED}缺失（$MAIN）${OFF}"
+  [ -f "$SERVICE" ] && echo "  服务文件：$SERVICE（存在）" || echo -e "  服务文件：${RED}缺失（$SERVICE）${OFF}"
+  [ -x "$HOP" ] && echo "  跳跃脚本：$HOP（可执行）" || echo "  跳跃脚本：缺失或不可执行"
+  if [ -f "$MAIN" ]; then
+    if "$MERURU_BIN" check -c "$MAIN" -C "$CONF" >/dev/null 2>&1; then
+      echo -e "  配置检查：${GRN}通过${OFF}"
+    else
+      echo -e "  配置检查：${RED}失败${OFF}"
+      "$MERURU_BIN" check -c "$MAIN" -C "$CONF" 2>&1 | head -n 5 | sed 's/^/    /'
+    fi
+  fi
+  ui_section '节点一致性（不显示 UUID / 密码 / 私钥）'
+  count=0
+  for m in "$META"/*.meta; do
+    [ -f "$m" ] || continue; count=$((count+1))
+    n=$(basename "$m" .meta); type=$(jq -r '.type // "?"' "$m" 2>/dev/null); port=$(jq -r '.port // "?"' "$m" 2>/dev/null); hop=$(jq -r '.hop // empty' "$m" 2>/dev/null)
+    jq -e '(.guard_port//0)>0' "$m" >/dev/null 2>&1 && guard_state='防偷开' || guard_state='防偷关'
+    if check_node_pair "$n" >/dev/null 2>&1; then
+      printf '  [OK]   %s  (%s, port=%s%s, %s)\n' "$n" "$type" "$port" "${hop:+, hop=$hop}" "$guard_state"
+    else
+      printf '  [FAIL] %s  (%s, port=%s%s)\n' "$n" "$type" "$port" "${hop:+, hop=$hop}"
+    fi
+  done
+  [ "$count" -gt 0 ] || echo '  （暂无节点）'
+  ui_section 'Caddy 与证书'
+  own_domain=$(cat "$CADDY_DIR/domain" 2>/dev/null || true)
+  c_state=$(timeout 5 systemctl is-active meruru-caddy.service 2>/dev/null || echo 未配置)
+  b_state=$(timeout 5 systemctl is-enabled meruru-caddy.service 2>/dev/null || echo 未配置)
+  echo "  Caddy：$c_state / 开机：$b_state  ·  域名：${own_domain:-未配置}"
+  if [ -n "$own_domain" ] && [ -x "$CADDY_BIN" ] && [ -f "$CADDY_DIR/Caddyfile" ]; then
+    "$CADDY_BIN" validate --config "$CADDY_DIR/Caddyfile" --adapter caddyfile >/dev/null 2>&1 && echo -e "  Caddyfile：${GRN}有效${OFF}" || echo -e "  Caddyfile：${RED}校验失败${OFF}"
+    local TLS_DOMAIN=$own_domain TLS_CERT= TLS_KEY=
+    if find_caddy_certificate >/dev/null 2>&1 && [ -s "$TLS_CERT" ]; then
+      cert_exp=$(openssl x509 -in "$TLS_CERT" -noout -enddate 2>/dev/null | sed 's/^notAfter=//')
+      echo "  证书到期：${cert_exp:-未知}"
+    else
+      echo '  证书状态：未找到有效证书'
+    fi
+  fi
+  ui_section '防火墙与监听'
+  if command -v ufw >/dev/null; then
+    echo "  UFW：$(LC_ALL=C ufw status 2>/dev/null | head -n 1 || echo 未知)"
+  else echo '  UFW：未安装'; fi
+  if command -v firewall-cmd >/dev/null; then
+    firewall-cmd --state >/dev/null 2>&1 && echo '  firewalld：running' || echo '  firewalld：not running'
+  else echo '  firewalld：未安装'; fi
+  ss -H -lntup 2>/dev/null | awk '{print "  " $1, $4, $7}' | grep -E 'sing-box|caddy' | head -n 20 || true
+  ui_section '备份目录占用'
+  local pat total_cnt total_sz
+  for pat in '.delete-backup.*' '.caddy-config-backup.*' '.tuic-alpn-backup.*' '.create-backup.*' '.quarantine.*'; do
+    total_cnt=$(find "$MERURU_HOME" -maxdepth 1 -type d -name "$pat" 2>/dev/null | wc -l)
+    [ "$total_cnt" -gt 0 ] || continue
+    total_sz=$(find "$MERURU_HOME" -maxdepth 1 -type d -name "$pat" -print0 2>/dev/null | xargs -0 -r du -shc 2>/dev/null | tail -n 1 | awk '{print $1}')
+    printf '  %-24s %s 个（共 %s）\n' "$pat" "$total_cnt" "${total_sz:-?}"
+  done
+  ui_section '最近错误日志（meruru / caddy）'
+  journalctl -u meruru.service -n 8 --no-pager 2>/dev/null | sed 's/^/  /' || true
+  [ ! -f "$CADDY_SERVICE" ] || journalctl -u meruru-caddy.service -n 5 --no-pager 2>/dev/null | sed 's/^/  /' || true
+}
+backup_manage() {
+  local choice pat confirm; local -a dirs=() old_dirs=()
+  ui_title '备份与隔离目录管理'
+  local found=0 sz
+  for pat in '.delete-backup.*' '.caddy-config-backup.*' '.tuic-alpn-backup.*' '.create-backup.*' '.quarantine.*'; do
+    mapfile -t dirs < <(find "$MERURU_HOME" -maxdepth 1 -type d -name "$pat" 2>/dev/null | sort)
+    [ "${#dirs[@]}" -gt 0 ] || continue
+    found=1
+    sz=$(du -shc "${dirs[@]}" 2>/dev/null | tail -n 1 | awk '{print $1}')
+    printf '  %-24s %s 个（共 %s）\n' "$pat" "${#dirs[@]}" "${sz:-?}"
+  done
+  [ "$found" = 1 ] || { echo '  当前没有历史备份或隔离目录。'; return 0; }
+  ui_rule
+  ui_item 1 '保留最近 3 份常规备份（清理更早的 delete/caddy/tuic/create 备份，不动隔离目录）'
+  ui_item 2 '清空全部常规备份（保留隔离目录 .quarantine.*）'
+  ui_item 3 '清空全部隔离目录（.quarantine.*）'
+  ui_item 0 '返回'
+  read -r -p '  选择：' choice || return 0
+  case "$choice" in
+    1)
+      local removed=0
+      for pat in '.delete-backup.*' '.caddy-config-backup.*' '.tuic-alpn-backup.*' '.create-backup.*'; do
+        mapfile -t dirs < <(ls -1dt "$MERURU_HOME"/$pat 2>/dev/null || true)
+        if [ "${#dirs[@]}" -gt 3 ]; then
+          old_dirs=("${dirs[@]:3}")
+          rm -rf "${old_dirs[@]}" && removed=$((removed+${#old_dirs[@]}))
+        fi
+      done
+      echo "  已清理 $removed 个过期备份目录。";;
+    2)
+      read -r -p '  确认清空全部常规备份（不含 .quarantine.*）？[y/N] ' confirm || return 0
+      [[ "$confirm" =~ ^[Yy]$ ]] || return 0
+      for pat in '.delete-backup.*' '.caddy-config-backup.*' '.tuic-alpn-backup.*' '.create-backup.*'; do
+        mapfile -t dirs < <(find "$MERURU_HOME" -maxdepth 1 -type d -name "$pat" 2>/dev/null)
+        [ "${#dirs[@]}" -eq 0 ] || rm -rf "${dirs[@]}"
+      done
+      echo '  已清空全部常规备份。';;
+    3)
+      read -r -p '  确认清空全部隔离目录（将丢失被隔离的配置与元数据）？[y/N] ' confirm || return 0
+      [[ "$confirm" =~ ^[Yy]$ ]] || return 0
+      mapfile -t dirs < <(find "$MERURU_HOME" -maxdepth 1 -type d -name '.quarantine.*' 2>/dev/null)
+      [ "${#dirs[@]}" -eq 0 ] || rm -rf "${dirs[@]}"
+      echo '  已清空全部隔离目录。';;
+    0) return 0;;
+    *) die '无效编号。';;
+  esac
+}
 runtime_menu() {
   local unit=meruru.service choice target boot state
   while :; do
@@ -2112,6 +2336,9 @@ runtime_menu() {
     ui_item 12 '修改快捷命令    当前：'"$(shortcut_name)"
     [ "${RECOVERY_MODE:-0}" != 1 ] || ui_item 13 '隔离损坏的节点配置（保留文件，不启动服务）'
     [ "${RECOVERY_MODE:-0}" = 1 ] || ui_item 14 '修复旧 TUIC ALPN    手动确认后执行'
+    [ "${RECOVERY_MODE:-0}" != 1 ] || ui_item 15 '重建缺失的主配置 / 服务文件'
+    ui_item 16 '一键体检    已脱敏诊断报告'
+    ui_item 17 '备份清理    管理历史备份 / 隔离目录'
     ui_rule; ui_item 0 '返回主菜单'
     read -r -p '  选择：' choice || return 0
     case "$choice" in
@@ -2135,6 +2362,9 @@ runtime_menu() {
             read -r -p '  确认修复？[y/N] ' target || target=
             [[ "$target" =~ ^[Yy]$ ]] && repair_tuic_alpn
           fi;;
+      15) repair_base_files;;
+      16) system_doctor;;
+      17) backup_manage;;
       0) return;;*) die '无效编号。';;
     esac
     pause
@@ -2151,15 +2381,27 @@ quarantine_config() {
   valid_index "$choice" "${#files[@]}" || return 1
   f=${files[$((10#$choice-1))]}; base=$(basename "$f" .json)
   dest=$(mktemp -d "$MERURU_HOME/.quarantine.XXXXXX") || return 1
-  timeout 25 systemctl stop meruru.service || { die '节点服务停止失败，未隔离文件。'; return 1; }
+  if [ -f "$SERVICE" ] && timeout 5 systemctl is-active --quiet meruru.service; then
+    timeout 25 systemctl stop meruru.service || { rmdir "$dest" 2>/dev/null || true; die '节点服务停止失败，未隔离文件。'; return 1; }
+  fi
   mv "$f" "$dest/" || return 1
   if [ -f "$META/$base.meta" ]; then
     mv "$META/$base.meta" "$dest/" || { mv "$dest/$base.json" "$CONF/"; die '元数据隔离失败，已恢复配置文件；服务保持停止。'; return 1; }
     network_remove_delta "$dest/$base.meta" /dev/null || echo "  规则清理失败，原元数据保留在 $dest，卸载时会重试。"
-    [ "$(jq -r .type "$dest/$base.meta" 2>/dev/null)" != vless-ws ] || caddy_ws_sync
+    if [ "$(jq -r .type "$dest/$base.meta" 2>/dev/null)" = vless-ws ]; then
+      caddy_ws_sync || echo '  提示：Caddy WS 路由同步失败，请检查 meruru-caddy.service。'
+    fi
   fi
-  echo "已隔离到 $dest，节点服务保持停止。证书保留。"
-  if "$MERURU_BIN" check -c "$MAIN" -C "$CONF"; then RECOVERY_MODE=0; echo '配置恢复有效，可从运行管理启动/重启服务。'; fi
+  echo "已隔离到 $dest，节点服务保持停止。同名证书保留在 certs/（如需重建同名节点请先清理）。"
+  if can_exit_recovery; then
+    RECOVERY_MODE=0; RECOVERY_REASON=; RECOVERY_DETAIL=
+    echo '配置与服务文件恢复有效，已退出恢复模式，可从运行管理启动/重启服务。'
+  else
+    RECOVERY_MODE=1
+    RECOVERY_REASON='隔离后仍缺少基础文件或配置校验未通过。'
+    RECOVERY_DETAIL=$("$MERURU_BIN" check -c "$MAIN" -C "$CONF" 2>&1 | head -n 5 || true)
+    echo '仍处于恢复模式；请检查是否缺少主配置/服务文件（可用 15 重建）或继续隔离其他坏节点。'
+  fi
 }
 help_menu() {
   local choice
@@ -2201,12 +2443,14 @@ help_menu() {
          echo '  若已有 TLS / WS 节点依赖域名，先处理依赖再更换域名。'
          echo '  祝愿墙心愿仅保存在当前访客浏览器，不是公共留言数据库。';;
       5) ui_section '按顺序检查'
-         echo '  进入 14：检查配置 → 查看状态 → 查看日志。'
+         echo '  进入 14 → 16 运行「一键体检」（自动脱敏，可放心粘贴排错）。'
          echo '  bind: address already in use：端口被占用，修改节点端口。'
          echo '  UDP timeout：检查云安全组、系统防火墙和运营商 UDP 限制。'
-         echo '  Hy2 端口跳跃：用运行管理中的诊断观察 NAT 命中计数。'
+         echo '  Hy2 端口跳跃：用 14 → 11 诊断观察 NAT 命中、apply_hop.sh 及防火墙放行。'
          echo '  TLS 错误：检查域名、证书、系统时间及客户端 SNI。'
          echo '  WS 失败：检查 Caddy 运行状态、路径及客户端使用的 443 入口。'
+         echo '  恢复模式下可在 14 → 13 隔离坏节点，或在 14 → 15 重建缺失基础文件。'
+         echo '  备份过多可在 14 → 17 清理过期备份。'
          echo '  SNI 扫描的屏蔽名单只能辅助判断，不能证明所有国内网络可达。';;
       6) ui_section '路径'
          printf '  快捷命令  %s / %s\n  管理脚本  %s/bin/manager\n  独立内核  %s\n  主配置    %s\n  节点配置  %s\n  节点信息  %s\n  Caddy     %s\n' "$(shortcut_name)" "$(shortcut_name | tr '[:upper:]' '[:lower:]')" "$MERURU_HOME" "$MERURU_BIN" "$MAIN" "$CONF" "$META" "$CADDY_DIR"
@@ -2450,9 +2694,19 @@ update_binary() {
       die '新版本启动失败，已恢复旧程序。'; return 1
     fi
     sleep 1
-    if ! systemctl is-active --quiet "$unit"; then
+    local pid1 pid2 r1 r2
+    pid1=$(timeout 5 systemctl show "$unit" -p MainPID --value 2>/dev/null || echo 0)
+    r1=$(timeout 5 systemctl show "$unit" -p NRestarts --value 2>/dev/null || echo 0)
+    if ! systemctl is-active --quiet "$unit" || [[ ! "$pid1" =~ ^[1-9][0-9]*$ ]]; then
       restore_update_binary "$target" "$unit" || return 1
       die '新版本未保持运行，已恢复旧程序。'; return 1
+    fi
+    sleep 2
+    pid2=$(timeout 5 systemctl show "$unit" -p MainPID --value 2>/dev/null || echo 0)
+    r2=$(timeout 5 systemctl show "$unit" -p NRestarts --value 2>/dev/null || echo 0)
+    if ! systemctl is-active --quiet "$unit" || [ "$pid1" != "$pid2" ] || [ "$r1" != "$r2" ]; then
+      restore_update_binary "$target" "$unit" || return 1
+      die '新版本重启后不稳定（进程退出或发生重启），已恢复旧程序。'; return 1
     fi
     if [ "$kind" = core ]; then
       local m failed=0
@@ -2535,11 +2789,11 @@ init() {
   ver=$(awk 'NR==1{print $3}' <<<"$ver")
   [[ "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]] && [ "$(printf '%s\n' 1.12.0 "$ver" | sort -V | head -n1)" = 1.12.0 ] || { die '现有内核版本不支持本脚本，需要 sing-box 1.12 或以上。'; return 1; }
   if [ ! -f "$MAIN" ] && { [ -f "$SERVICE" ] || [ -n "$(find "$CONF" "$META" -maxdepth 1 -type f \( -name '*.json' -o -name '*.meta' \) -print -quit 2>/dev/null)" ]; }; then
-    RECOVERY_MODE=1; echo '  主配置缺失，已保留现有节点和服务状态；请从备份恢复主配置。'
+    RECOVERY_MODE=1; RECOVERY_REASON='主配置缺失（config.json）'; RECOVERY_DETAIL='请从备份恢复，或进入 14 → 15 重建默认主配置。'
     install_manager || return 1; return 0
   fi
   if [ -f "$MAIN" ] && [ ! -f "$SERVICE" ]; then
-    RECOVERY_MODE=1; echo '  服务文件缺失，已保留现有配置与服务状态；请先从备份恢复服务文件。'
+    RECOVERY_MODE=1; RECOVERY_REASON='服务文件缺失（meruru.service）'; RECOVERY_DETAIL='请从备份恢复，或进入 14 → 15 重建服务文件。'
     install_manager || return 1; return 0
   fi
   if [ ! -f "$MAIN" ] || [ ! -f "$SERVICE" ]; then
@@ -2547,11 +2801,12 @@ init() {
     write_base || return 1; fresh=1
   fi
   write_hop_script || return 1
-  if ! "$MERURU_BIN" check -c "$MAIN" -C "$CONF"; then
-    RECOVERY_MODE=1; echo '  配置检查失败，进入恢复模式：可查看日志、删除坏节点或回退脚本。'
+  local check_err
+  if ! check_err=$("$MERURU_BIN" check -c "$MAIN" -C "$CONF" 2>&1); then
+    RECOVERY_MODE=1; RECOVERY_REASON='配置检查失败'; RECOVERY_DETAIL=$(printf '%s\n' "$check_err" | head -n 5)
     install_manager || return 1; return 0
   fi
-  RECOVERY_MODE=0
+  RECOVERY_MODE=0; RECOVERY_REASON=; RECOVERY_DETAIL=
   if [ -f "$MERURU_HOME/rtt-limit" ]; then local limit; limit=$(<"$MERURU_HOME/rtt-limit"); [[ "$limit" =~ ^[0-9]+$ ]] && [ "$limit" -ge 5 ] && [ "$limit" -le 200 ] && SNI_MAX_RTT_MS=$limit; fi
   repair_tuic_alpn || return 1
   if [ "$fresh" = 1 ]; then restart || { die 'MERURU 初次启动失败，请查看服务日志。'; return 1; }; fi
@@ -2564,6 +2819,11 @@ menu() {
   ui_title 'sing-box 管理面板'
   printf '  服务  %b\n' "$status"
   printf '  版本  %s  ·  命令 meruru / %s / %s\n' "$MERURU_VERSION" "$(shortcut_name | tr '[:upper:]' '[:lower:]')" "$(shortcut_name | tr '[:lower:]' '[:upper:]')"
+  if [ "${RECOVERY_MODE:-0}" = 1 ]; then
+    printf '\n  %b[恢复模式]%b %s\n' "$RED$BOLD" "$OFF" "${RECOVERY_REASON:-配置或服务异常}"
+    [ -z "${RECOVERY_DETAIL:-}" ] || sed 's/^/    /' <<<"$RECOVERY_DETAIL"
+    echo '    可进入 14（运行管理）→ 13 隔离坏节点 / 15 重建基础文件 / 16 一键体检，或主菜单 16 → 4 回退脚本。'
+  fi
   ui_section '创建节点'
   ui_item 1 'VLESS        REALITY · Vision'
   ui_item 2 'AnyTLS       REALITY'

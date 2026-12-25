@@ -271,5 +271,10 @@ jq -e '.data.asns | type=="array" and length==1 and ((.[0]|type=="string") or (.
   && jq -e --arg a "394161" '(.data.asns[0]|tostring)==$a' <<<"$ripe_mock" >/dev/null \
   && ok 'RIPEstat string ASN check passes' || ng 'RIPEstat string ASN check failed'
 
+echo '=== 12. runtime_menu numbering contiguous (1..15, recovery 16..17) ==='
+rm_items=$(awk '/^runtime_menu\(\) \{/{f=1;next} f && /^    ui_rule;/{exit} f && /ui_item [0-9]+ /{if(match($0,/ui_item ([0-9]+)/,m)) print m[1]}' "$FILE" | tr '\n' ' ' | sed 's/ $//')
+[ "$rm_items" = "1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17" ] \
+  && ok "runtime_menu items contiguous ($rm_items)" || ng "runtime_menu items not contiguous ($rm_items)"
+
 echo "=== SUMMARY: pass=$pass fail=$fail ==="
 [ "$fail" -eq 0 ]

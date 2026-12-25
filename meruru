@@ -14,7 +14,7 @@ CADDY_BIN="$MERURU_HOME/bin/caddy"
 CADDY_DIR="$MERURU_HOME/caddy"
 CADDY_SERVICE=/etc/systemd/system/meruru-caddy.service
 COMMAND_DIR=/usr/local/bin
-MERURU_VERSION=1.0.19
+MERURU_VERSION=1.0.20
 UPDATE_URL=https://raw.githubusercontent.com/shinkumiyo/itsmeruru/main/meruru
 LEGACY_HOME=/etc/sbx
 LEGACY_SERVICE=/etc/systemd/system/sbx.service
@@ -1679,6 +1679,13 @@ show_node() {
     hop=$(jq -r '.hop // empty' "$m")
     if [ -n "$hop" ]; then
       v2link=$(printf 'hysteria2://%s@%s:%s/?insecure=1&mport=%s#%s' "$(jq -r .password "$m")" "$ip" "$(jq -r .port "$m")" "$hop" "$(jq -r .name "$m")")
+      local single_link
+      single_link=$(printf 'hysteria2://%s@%s:%s/?insecure=1#%s' "$(jq -r .password "$m")" "$ip" "$(jq -r .port "$m")" "$(jq -r .name "$m")")
+      jq --arg server "$ip" --arg hop "$hop" '{name,type:"hysteria2",server:($server|ltrimstr("[")|rtrimstr("]")),port,ports:$hop,password,"skip-cert-verify":true,udp:true}' "$m"
+      echo "请在云安全组放行 UDP $hop（及基础端口 UDP $(jq -r .port "$m")）；可在 14 → 11 诊断跳跃 NAT 计数。"
+    else
+      jq --arg server "$ip" '{name,type:"hysteria2",server:($server|ltrimstr("[")|rtrimstr("]")),port,password,"skip-cert-verify":true,udp:true}' "$m"
+      echo "请在云安全组放行 UDP $(jq -r .port "$m")。"
     fi
   fi
   if [ "$type" = vless ]; then jq -n --arg name "$n" --arg server "$ip" --argjson port "$(jq .port "$m")" --arg uuid "$(jq -r .uuid "$m")" --arg sni "$(jq -r .domain "$m")" --arg fp "$DEFAULT_FP" --arg pbk "$(jq -r .pbk "$m")" --arg sid "$(jq -r .sid "$m")" '{name:$name,type:"vless",server:($server|ltrimstr("[")|rtrimstr("]")),port:$port,uuid:$uuid,encryption:"none",network:"tcp",tls:true,servername:$sni,"client-fingerprint":$fp,"skip-cert-verify":true,udp:true,flow:"xtls-rprx-vision","reality-opts":{"public-key":$pbk,"short-id":$sid}}'; fi
@@ -1696,8 +1703,13 @@ show_node() {
   ui_section '扫码导入'
   if command -v qrencode >/dev/null; then qrencode -t ANSIUTF8 "$link" || echo '  二维码生成失败，可复制下方链接。'; else echo '  未安装 qrencode，可复制下方链接。'; fi
   ui_section '分享链接 · 长按或选中复制'
-  printf '  %s\n' "$link"
-  if [ -n "${v2link:-}" ]; then printf '\n  v2rayN（mport）\n  %s\n' "$v2link"; fi
+  if [ "$type" = hysteria2 ] && [ -n "${hop:-}" ]; then
+    printf '  通用 / 官方格式（Mihomo / sing-box / Shadowrocket）\n  %s\n' "$link"
+    printf '\n  兼容格式（v2rayN / Nekobox 等，使用 mport）\n  %s\n' "$v2link"
+    printf '\n  单端口直连备用（排查跳跃规则 / 安全组放行用）\n  %s\n' "$single_link"
+  else
+    printf '  %s\n' "$link"
+  fi
   return 0
 }
 node_picker() { # Prints stable numbered nodes and stores the selected safe filename in NODE_SELECTED.
@@ -2468,11 +2480,14 @@ runtime_menu() {
     ui_item 10 '开启 BBR'
     ui_item 11 'Hysteria2 端口跳跃诊断'
     ui_item 12 '修改快捷命令    当前：'"$(shortcut_name)"
-    [ "${RECOVERY_MODE:-0}" != 1 ] || ui_item 13 '隔离损坏的节点配置（保留文件，不启动服务）'
-    [ "${RECOVERY_MODE:-0}" = 1 ] || ui_item 14 '修复旧 TUIC ALPN    手动确认后执行'
-    [ "${RECOVERY_MODE:-0}" != 1 ] || ui_item 15 '重建缺失的主配置 / 服务文件'
-    ui_item 16 '一键体检    已脱敏诊断报告'
-    ui_item 17 '备份清理    管理历史备份 / 隔离目录'
+    ui_item 13 '一键体检    已脱敏诊断报告'
+    ui_item 14 '备份清理    管理历史备份 / 隔离目录'
+    ui_item 15 "修复旧 TUIC ALPN    $([ "${RECOVERY_MODE:-0}" = 1 ] && echo '恢复模式不可用' || echo '手动确认后执行')"
+    if [ "${RECOVERY_MODE:-0}" = 1 ]; then
+      ui_section '恢复模式操作'
+      ui_item 16 '隔离损坏的节点配置（保留文件，不启动服务）'
+      ui_item 17 '重建缺失的主配置 / 服务文件'
+    fi
     ui_rule; ui_item 0 '返回主菜单'
     read -r -p '  选择：' choice || return 0
     case "$choice" in
@@ -2490,15 +2505,16 @@ runtime_menu() {
       7) service_check "$unit" && echo '配置检查通过。';;
       8) journalctl -u "$unit" -n 80 --no-pager;;
       9) service_follow_logs "$unit";;
-      10) enable_bbr;;11) diagnose_hy2;;12)change_shortcut;;13)quarantine_config;;
-      14) if [ "${RECOVERY_MODE:-0}" = 1 ]; then die '恢复模式下无法修改节点。'; else
+      10) enable_bbr;;11) diagnose_hy2;;12)change_shortcut;;
+      13) system_doctor;;
+      14) backup_manage;;
+      15) if [ "${RECOVERY_MODE:-0}" = 1 ]; then die '恢复模式下无法修改节点。'; else
             echo '  为缺少 ALPN 的旧 TUIC 节点补齐 h3；运行中的节点服务会重启。'
             read -r -p '  确认修复？[y/N] ' target || target=
             [[ "$target" =~ ^[Yy]$ ]] && repair_tuic_alpn
           fi;;
-      15) repair_base_files;;
-      16) system_doctor;;
-      17) backup_manage;;
+      16) quarantine_config;;
+      17) repair_base_files;;
       0) return;;*) die '无效编号。';;
     esac
     pause
@@ -2534,7 +2550,7 @@ quarantine_config() {
     RECOVERY_MODE=1
     RECOVERY_REASON='隔离后仍缺少基础文件或配置校验未通过。'
     RECOVERY_DETAIL=$("$MERURU_BIN" check -c "$MAIN" -C "$CONF" 2>&1 | head -n 5 || true)
-    echo '仍处于恢复模式；请检查是否缺少主配置/服务文件（可用 15 重建）或继续隔离其他坏节点。'
+    echo '仍处于恢复模式；请检查是否缺少主配置/服务文件（可用 17 重建）或继续隔离其他坏节点。'
   fi
 }
 help_menu() {
@@ -2577,14 +2593,14 @@ help_menu() {
          echo '  若已有 TLS / WS 节点依赖域名，先处理依赖再更换域名。'
          echo '  祝愿墙心愿仅保存在当前访客浏览器，不是公共留言数据库。';;
       5) ui_section '按顺序检查'
-         echo '  进入 14 → 16 运行「一键体检」（自动脱敏，可放心粘贴排错）。'
+         echo '  进入 14 → 13 运行「一键体检」（自动脱敏，可放心粘贴排错）。'
          echo '  bind: address already in use：端口被占用，修改节点端口。'
          echo '  UDP timeout：检查云安全组、系统防火墙和运营商 UDP 限制。'
          echo '  Hy2 端口跳跃：用 14 → 11 诊断观察 NAT 命中、apply_hop.sh 及防火墙放行。'
          echo '  TLS 错误：检查域名、证书、系统时间及客户端 SNI。'
          echo '  WS 失败：检查 Caddy 运行状态、路径及客户端使用的 443 入口。'
-         echo '  恢复模式下可在 14 → 13 隔离坏节点，或在 14 → 15 重建缺失基础文件。'
-         echo '  备份过多可在 14 → 17 清理过期备份。'
+         echo '  恢复模式下可在 14 → 16 隔离坏节点，或在 14 → 17 重建缺失基础文件。'
+         echo '  备份过多可在 14 → 14 清理过期备份。'
          echo '  SNI 扫描的屏蔽名单只能辅助判断，不能证明所有国内网络可达。';;
       6) ui_section '路径'
          printf '  快捷命令  %s / %s\n  管理脚本  %s/bin/manager\n  独立内核  %s\n  主配置    %s\n  节点配置  %s\n  节点信息  %s\n  Caddy     %s\n' "$(shortcut_name)" "$(shortcut_name | tr '[:upper:]' '[:lower:]')" "$MERURU_HOME" "$MERURU_BIN" "$MAIN" "$CONF" "$META" "$CADDY_DIR"
@@ -2924,11 +2940,11 @@ init() {
   ver=$(awk 'NR==1{print $3}' <<<"$ver")
   [[ "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]] && [ "$(printf '%s\n' 1.12.0 "$ver" | sort -V | head -n1)" = 1.12.0 ] || { die '现有内核版本不支持本脚本，需要 sing-box 1.12 或以上。'; return 1; }
   if [ ! -f "$MAIN" ] && { [ -f "$SERVICE" ] || [ -n "$(find "$CONF" "$META" -maxdepth 1 -type f \( -name '*.json' -o -name '*.meta' \) -print -quit 2>/dev/null)" ]; }; then
-    RECOVERY_MODE=1; RECOVERY_REASON='主配置缺失（config.json）'; RECOVERY_DETAIL='请从备份恢复，或进入 14 → 15 重建默认主配置。'
+    RECOVERY_MODE=1; RECOVERY_REASON='主配置缺失（config.json）'; RECOVERY_DETAIL='请从备份恢复，或进入 14 → 17 重建默认主配置。'
     install_manager || return 1; return 0
   fi
   if [ -f "$MAIN" ] && [ ! -f "$SERVICE" ]; then
-    RECOVERY_MODE=1; RECOVERY_REASON='服务文件缺失（meruru.service）'; RECOVERY_DETAIL='请从备份恢复，或进入 14 → 15 重建服务文件。'
+    RECOVERY_MODE=1; RECOVERY_REASON='服务文件缺失（meruru.service）'; RECOVERY_DETAIL='请从备份恢复，或进入 14 → 17 重建服务文件。'
     install_manager || return 1; return 0
   fi
   if [ ! -f "$MAIN" ] || [ ! -f "$SERVICE" ]; then
@@ -2957,7 +2973,7 @@ menu() {
   if [ "${RECOVERY_MODE:-0}" = 1 ]; then
     printf '\n  %b[恢复模式]%b %s\n' "$RED$BOLD" "$OFF" "${RECOVERY_REASON:-配置或服务异常}"
     [ -z "${RECOVERY_DETAIL:-}" ] || sed 's/^/    /' <<<"$RECOVERY_DETAIL"
-    echo '    可进入 14（运行管理）→ 13 隔离坏节点 / 15 重建基础文件 / 16 一键体检，或主菜单 16 → 4 回退脚本。'
+    echo '    可进入 14（运行管理）→ 13 一键体检 / 16 隔离坏节点 / 17 重建基础文件，或主菜单 16 → 4 回退脚本。'
   fi
   ui_section '创建节点'
   ui_item 1 'VLESS        REALITY · Vision'

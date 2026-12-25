@@ -14,7 +14,7 @@ CADDY_BIN="$MERURU_HOME/bin/caddy"
 CADDY_DIR="$MERURU_HOME/caddy"
 CADDY_SERVICE=/etc/systemd/system/meruru-caddy.service
 COMMAND_DIR=/usr/local/bin
-MERURU_VERSION=1.0.21
+MERURU_VERSION=1.0.22
 UPDATE_URL=https://raw.githubusercontent.com/shinkumiyo/itsmeruru/main/meruru
 LEGACY_HOME=/etc/sbx
 LEGACY_SERVICE=/etc/systemd/system/sbx.service
@@ -1725,10 +1725,47 @@ node_picker() { # Prints stable numbered nodes and stores the selected safe file
   valid_index "$n" "${#files[@]}" || { die '编号无效。'; return 1; }
   NODE_SELECTED=${files[$((10#$n-1))]%.meta}
 }
+export_all_links() { # Print one clean URI per line for direct paste into subscription panels.
+  local ip= need_ip=0 f n type link count=0 failed=0; local -a files=()
+  mapfile -t files < <(find "$META" -maxdepth 1 -type f -name '*.meta' -printf '%f\n' 2>/dev/null | sort)
+  [ "${#files[@]}" -gt 0 ] || { echo '暂无节点。'; return 1; }
+  for f in "${files[@]}"; do
+    type=$(jq -r '.type // empty' "$META/$f" 2>/dev/null)
+    case "$type" in trojan|vless-ws) :;; *) need_ip=1; break;; esac
+  done
+  if [ "$need_ip" = 1 ]; then
+    ip=$(public_ip) || return 1
+  fi
+  ui_title '全部节点纯链接（每行一条）'
+  for f in "${files[@]}"; do
+    n=${f%.meta}
+    if link=$(node_link "$n" "$ip" 2>/dev/null) && [[ "$link" = *://* ]]; then
+      printf '%s\n' "$link"
+      count=$((count + 1))
+    else
+      failed=$((failed + 1))
+    fi
+  done
+  ui_rule
+  if [ "$failed" -gt 0 ]; then
+    echo "  已导出 $count 条纯链接（跳过 $failed 个无分享链接或异常节点）；可直接整段复制进订阅面板。"
+  else
+    echo "  已导出 $count 条纯链接；可直接整段复制进订阅面板。"
+  fi
+}
 show_nodes() {
-  local x
-  node_picker || return
-  show_node "$NODE_SELECTED"
+  local choice
+  ui_title '查看节点'
+  ui_item 1 '查看单个节点    详情 / 二维码 / 链接'
+  ui_item 2 '导出全部链接    每行一条纯链接（直接粘贴进订阅面板）'
+  ui_rule; ui_item 0 '返回'
+  read -r -p '  选择 [1]：' choice || return 0
+  case "${choice:-1}" in
+    1) node_picker || return; show_node "$NODE_SELECTED";;
+    2) export_all_links;;
+    0) return 0;;
+    *) die '无效编号。';;
+  esac
 }
 delete_node() {
   local choice confirm n

@@ -61,6 +61,7 @@ source <(
     uri_add_query \
     check_node_pair \
     node_link \
+    export_all_links \
     guard_environment_safe \
     can_exit_recovery \
     backup_manage \
@@ -299,6 +300,18 @@ l_tu=$(node_link tu1 1.2.3.4)
 jq -n '{name:"hy1",type:"hysteria2",port:20005,password:"pw3",hop:"20010-20019"}' >"$META/hy1.meta"
 l_hy=$(node_link hy1 1.2.3.4)
 [ "$l_hy" = 'hysteria2://pw3@1.2.3.4:20010-20019/?insecure=1#hy1' ] && ok 'Hy2 hopping link' || ng "Hy2 link got [$l_hy]"
+
+# export_all_links fetches public_ip once and prints pure URI lines (skipping non-URI direct nodes)
+jq -n '{name:"rawdir",type:"direct",port:20006,host:"8.8.8.8",target_port:53}' >"$META/rawdir.meta"
+: >"$TMPD/ip_calls"
+public_ip() { echo x >>"$TMPD/ip_calls"; printf '1.2.3.4'; }
+rm -f "$META/n1.meta"
+all_out=$(export_all_links)
+unset -f public_ip
+ip_calls=$(wc -l <"$TMPD/ip_calls" | tr -d '[:space:]')
+uri_lines=$(printf '%s\n' "$all_out" | grep -c '^[a-z0-9]*://' || true)
+[ "$ip_calls" = 1 ] && [ "$uri_lines" = 5 ] && [[ "$all_out" != *'TCP+UDP'* && "$all_out" = *'跳过 1 个'* ]] \
+  && ok 'export_all_links fetches IP once and emits 5 clean URIs' || ng "export_all_links calls=$ip_calls lines=$uri_lines out=$all_out"
 
 echo "=== SUMMARY: pass=$pass fail=$fail ==="
 [ "$fail" -eq 0 ]

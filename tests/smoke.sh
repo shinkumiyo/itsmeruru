@@ -60,6 +60,7 @@ source <(
     parse_standard_landing_uri \
     uri_add_query \
     check_node_pair \
+    node_link \
     guard_environment_safe \
     can_exit_recovery \
     backup_manage \
@@ -271,10 +272,33 @@ jq -e '.data.asns | type=="array" and length==1 and ((.[0]|type=="string") or (.
   && jq -e --arg a "394161" '(.data.asns[0]|tostring)==$a' <<<"$ripe_mock" >/dev/null \
   && ok 'RIPEstat string ASN check passes' || ng 'RIPEstat string ASN check failed'
 
-echo '=== 12. runtime_menu numbering contiguous (1..15, recovery 16..17) ==='
+echo '=== 12. runtime_menu numbering contiguous (1..14, recovery 15..16) ==='
 rm_items=$(awk '/^runtime_menu\(\) \{/{f=1;next} f && /^    ui_rule;/{exit} f && /ui_item [0-9]+ /{if(match($0,/ui_item ([0-9]+)/,m)) print m[1]}' "$FILE" | tr '\n' ' ' | sed 's/ $//')
-[ "$rm_items" = "1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17" ] \
+[ "$rm_items" = "1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16" ] \
   && ok "runtime_menu items contiguous ($rm_items)" || ng "runtime_menu items not contiguous ($rm_items)"
+
+echo '=== 13. node_link accuracy checks with real jq ==='
+DEFAULT_FP=safari
+jq -n '{name:"ss1",type:"shadowsocks",port:20001,password:"Ab+/Cd=="}' >"$META/ss1.meta"
+l_ss=$(node_link ss1 1.2.3.4)
+[ "$l_ss" = 'ss://2022-blake3-aes-128-gcm:Ab%2B%2FCd%3D%3D@1.2.3.4:20001#ss1' ] && ok 'SS-2022 SIP022 link' || ng "SS-2022 link got [$l_ss]"
+
+jq -n '{name:"vl1",type:"vless",port:20002,uuid:"11111111-1111-4111-8111-111111111111",domain:"a.edu",pbk:"pk",sid:"ab12"}' >"$META/vl1.meta"
+l_vl=$(node_link vl1 1.2.3.4)
+[[ "$l_vl" = 'vless://11111111-1111-4111-8111-111111111111@1.2.3.4:20002?'* && "$l_vl" != *allowInsecure* && "$l_vl" = *'security=reality'* ]] && ok 'VLESS REALITY link clean' || ng "VLESS link got [$l_vl]"
+
+jq -n '{name:"at1",type:"anytls",port:20003,password:"pw1",domain:"a.edu",pbk:"pk",sid:"ab12"}' >"$META/at1.meta"
+l_at=$(node_link at1 1.2.3.4)
+[[ "$l_at" = 'anytls://pw1@1.2.3.4:20003?'* && "$l_at" != *allowInsecure* ]] && ok 'AnyTLS link clean' || ng "AnyTLS link got [$l_at]"
+
+jq -n '{name:"tu1",type:"tuic",port:20004,uuid:"22222222-2222-4222-8222-222222222222",password:"pw2"}' >"$META/tu1.meta"
+jq -n '{inbounds:[{tls:{alpn:["h3"]}}]}' >"$CONF/tu1.json"
+l_tu=$(node_link tu1 1.2.3.4)
+[[ "$l_tu" = *'udp_relay_mode=native'* && "$l_tu" = *'alpn=h3'* && "$l_tu" = *'allow_insecure=1'* ]] && ok 'TUIC v5 link has udp_relay_mode' || ng "TUIC link got [$l_tu]"
+
+jq -n '{name:"hy1",type:"hysteria2",port:20005,password:"pw3",hop:"20010-20019"}' >"$META/hy1.meta"
+l_hy=$(node_link hy1 1.2.3.4)
+[ "$l_hy" = 'hysteria2://pw3@1.2.3.4:20010-20019/?insecure=1#hy1' ] && ok 'Hy2 hopping link' || ng "Hy2 link got [$l_hy]"
 
 echo "=== SUMMARY: pass=$pass fail=$fail ==="
 [ "$fail" -eq 0 ]

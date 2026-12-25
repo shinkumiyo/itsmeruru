@@ -14,7 +14,7 @@ CADDY_BIN="$MERURU_HOME/bin/caddy"
 CADDY_DIR="$MERURU_HOME/caddy"
 CADDY_SERVICE=/etc/systemd/system/meruru-caddy.service
 COMMAND_DIR=/usr/local/bin
-MERURU_VERSION=1.0.20
+MERURU_VERSION=1.0.21
 UPDATE_URL=https://raw.githubusercontent.com/shinkumiyo/itsmeruru/main/meruru
 LEGACY_HOME=/etc/sbx
 LEGACY_SERVICE=/etc/systemd/system/sbx.service
@@ -1657,13 +1657,14 @@ node_link() { # prints one URI
   case "$type" in
     trojan) printf 'trojan://%s@%s:%s?security=tls&sni=%s&type=tcp#%s\n' "$(jq -r .password "$m")" "$(jq -r .domain "$m")" "$(jq -r .port "$m")" "$(jq -r .domain "$m")" "$(jq -r .name "$m")";;
     vless-ws) printf 'vless://%s@%s:443?encryption=none&security=tls&type=ws&sni=%s&host=%s&path=%s#%s\n' "$(jq -r .uuid "$m")" "$(jq -r .domain "$m")" "$(jq -r .domain "$m")" "$(jq -r .domain "$m")" "$(jq -r '.path | @uri' "$m")" "$(jq -r .name "$m")";;
-    vless) printf 'vless://%s@%s:%s?encryption=none&flow=xtls-rprx-vision&security=reality&sni=%s&fp=%s&pbk=%s&sid=%s&allowInsecure=1&type=tcp#%s\n' "$(jq -r .uuid "$m")" "$ip" "$(jq -r .port "$m")" "$(jq -r .domain "$m")" "$DEFAULT_FP" "$(jq -r .pbk "$m")" "$(jq -r .sid "$m")" "$(jq -r .name "$m")";;
-    anytls) printf 'anytls://%s@%s:%s?security=reality&sni=%s&fp=%s&pbk=%s&sid=%s&allowInsecure=1#%s\n' "$(jq -r .password "$m")" "$ip" "$(jq -r .port "$m")" "$(jq -r .domain "$m")" "$DEFAULT_FP" "$(jq -r .pbk "$m")" "$(jq -r .sid "$m")" "$(jq -r .name "$m")";;
+    vless) printf 'vless://%s@%s:%s?encryption=none&flow=xtls-rprx-vision&security=reality&sni=%s&fp=%s&pbk=%s&sid=%s&type=tcp#%s\n' "$(jq -r .uuid "$m")" "$ip" "$(jq -r .port "$m")" "$(jq -r .domain "$m")" "$DEFAULT_FP" "$(jq -r .pbk "$m")" "$(jq -r .sid "$m")" "$(jq -r .name "$m")";;
+    anytls) printf 'anytls://%s@%s:%s?security=reality&sni=%s&fp=%s&pbk=%s&sid=%s#%s\n' "$(jq -r .password "$m")" "$ip" "$(jq -r .port "$m")" "$(jq -r .domain "$m")" "$DEFAULT_FP" "$(jq -r .pbk "$m")" "$(jq -r .sid "$m")" "$(jq -r .name "$m")";;
     # Official Hysteria2 URI: port hopping is the authority port itself, not an mport query parameter.
     hysteria2) local hop; hop=$(jq -r '.hop // empty' "$m"); printf 'hysteria2://%s@%s:%s/?insecure=1#%s\n' "$(jq -r .password "$m")" "$ip" "${hop:-$(jq -r .port "$m")}" "$(jq -r .name "$m")";;
     tuic) local alpn; alpn=$(jq -er '.inbounds[0].tls.alpn | join(",") | select(length>0) | @uri' "$CONF/$1.json") || return 1
-      printf 'tuic://%s:%s@%s:%s?congestion_control=bbr&allow_insecure=1&alpn=%s&sni=meruru#%s\n' "$(jq -r .uuid "$m")" "$(jq -r .password "$m")" "$ip" "$(jq -r .port "$m")" "$alpn" "$(jq -r .name "$m")";;
-    shadowsocks) printf 'ss://%s@%s:%s#%s\n' "$(printf '2022-blake3-aes-128-gcm:%s' "$(jq -r .password "$m")" | base64 | tr -d '\n')" "$ip" "$(jq -r .port "$m")" "$(jq -r .name "$m")";;
+      printf 'tuic://%s:%s@%s:%s?congestion_control=bbr&udp_relay_mode=native&allow_insecure=1&alpn=%s&sni=meruru#%s\n' "$(jq -r .uuid "$m")" "$(jq -r .password "$m")" "$ip" "$(jq -r .port "$m")" "$alpn" "$(jq -r .name "$m")";;
+    # SIP022: SS-2022 uses plaintext method:url-encoded-key (never double base64).
+    shadowsocks) printf 'ss://2022-blake3-aes-128-gcm:%s@%s:%s#%s\n' "$(jq -r '.password | @uri' "$m")" "$ip" "$(jq -r .port "$m")" "$(jq -r .name "$m")";;
     direct) if jq -e '.landing_scheme and .landing_auth and .landing_suffix' "$m" >/dev/null 2>&1; then build_forwarded_standard "$(jq -r .landing_scheme "$m")" "$(jq -r .landing_auth "$m")" "$(jq -r .landing_suffix "$m")" "$ip" "$(jq -r .port "$m")"; elif jq -e '.landing_vless_auth and .landing_vless_suffix' "$m" >/dev/null 2>&1; then build_forwarded_standard vless "$(jq -r .landing_vless_auth "$m")" "$(jq -r .landing_vless_suffix "$m")" "$ip" "$(jq -r .port "$m")"; else printf 'TCP+UDP %s:%s -> %s:%s\n' "$ip" "$(jq -r .port "$m")" "$(jq -r .host "$m")" "$(jq -r .target_port "$m")"; fi;; esac
 }
 show_node() {
@@ -1679,16 +1680,13 @@ show_node() {
     hop=$(jq -r '.hop // empty' "$m")
     if [ -n "$hop" ]; then
       v2link=$(printf 'hysteria2://%s@%s:%s/?insecure=1&mport=%s#%s' "$(jq -r .password "$m")" "$ip" "$(jq -r .port "$m")" "$hop" "$(jq -r .name "$m")")
-      local single_link
-      single_link=$(printf 'hysteria2://%s@%s:%s/?insecure=1#%s' "$(jq -r .password "$m")" "$ip" "$(jq -r .port "$m")" "$(jq -r .name "$m")")
-      jq --arg server "$ip" --arg hop "$hop" '{name,type:"hysteria2",server:($server|ltrimstr("[")|rtrimstr("]")),port,ports:$hop,password,"skip-cert-verify":true,udp:true}' "$m"
       echo "请在云安全组放行 UDP $hop（及基础端口 UDP $(jq -r .port "$m")）；可在 14 → 11 诊断跳跃 NAT 计数。"
     else
-      jq --arg server "$ip" '{name,type:"hysteria2",server:($server|ltrimstr("[")|rtrimstr("]")),port,password,"skip-cert-verify":true,udp:true}' "$m"
       echo "请在云安全组放行 UDP $(jq -r .port "$m")。"
     fi
   fi
-  if [ "$type" = vless ]; then jq -n --arg name "$n" --arg server "$ip" --argjson port "$(jq .port "$m")" --arg uuid "$(jq -r .uuid "$m")" --arg sni "$(jq -r .domain "$m")" --arg fp "$DEFAULT_FP" --arg pbk "$(jq -r .pbk "$m")" --arg sid "$(jq -r .sid "$m")" '{name:$name,type:"vless",server:($server|ltrimstr("[")|rtrimstr("]")),port:$port,uuid:$uuid,encryption:"none",network:"tcp",tls:true,servername:$sni,"client-fingerprint":$fp,"skip-cert-verify":true,udp:true,flow:"xtls-rprx-vision","reality-opts":{"public-key":$pbk,"short-id":$sid}}'; fi
+  if [ "$type" = vless ]; then jq -n --arg name "$n" --arg server "$ip" --argjson port "$(jq .port "$m")" --arg uuid "$(jq -r .uuid "$m")" --arg sni "$(jq -r .domain "$m")" --arg fp "$DEFAULT_FP" --arg pbk "$(jq -r .pbk "$m")" --arg sid "$(jq -r .sid "$m")" '{name:$name,type:"vless",server:($server|ltrimstr("[")|rtrimstr("]")),port:$port,uuid:$uuid,encryption:"none",network:"tcp",tls:true,servername:$sni,"client-fingerprint":$fp,udp:true,"packet-encoding":"xudp",flow:"xtls-rprx-vision","reality-opts":{"public-key":$pbk,"short-id":$sid}}'; fi
+  if [ "$type" = anytls ]; then echo '  提示：Mihomo 不支持 AnyTLS + REALITY；如需 REALITY 通用兼容建议选 VLESS。'; fi
   if [ "$type" = tuic ]; then
     local alpn; alpn=$(jq -ce '.inbounds[0].tls.alpn | select(type=="array" and length>0)' "$CONF/$n.json") || return 1
     jq --arg server "$ip" --argjson alpn "$alpn" '{name,type:"tuic",server:($server|ltrimstr("[")|rtrimstr("]")),port,uuid,password,sni:"meruru",alpn:$alpn,"skip-cert-verify":true,"congestion-controller":"bbr","udp-relay-mode":"native","reduce-rtt":false,udp:true}' "$m"
@@ -1702,13 +1700,10 @@ show_node() {
   fi
   ui_section '扫码导入'
   if command -v qrencode >/dev/null; then qrencode -t ANSIUTF8 "$link" || echo '  二维码生成失败，可复制下方链接。'; else echo '  未安装 qrencode，可复制下方链接。'; fi
-  ui_section '分享链接 · 长按或选中复制'
+  ui_section '分享链接 · 直接复制添加'
+  printf '  %s\n' "$link"
   if [ "$type" = hysteria2 ] && [ -n "${hop:-}" ]; then
-    printf '  通用 / 官方格式（Mihomo / sing-box / Shadowrocket）\n  %s\n' "$link"
-    printf '\n  兼容格式（v2rayN / Nekobox 等，使用 mport）\n  %s\n' "$v2link"
-    printf '\n  单端口直连备用（排查跳跃规则 / 安全组放行用）\n  %s\n' "$single_link"
-  else
-    printf '  %s\n' "$link"
+    printf '\n  提示：若所用客户端不支持端口段，改用下面这条：\n  %s\n' "$v2link"
   fi
   return 0
 }
@@ -2482,11 +2477,10 @@ runtime_menu() {
     ui_item 12 '修改快捷命令    当前：'"$(shortcut_name)"
     ui_item 13 '一键体检    已脱敏诊断报告'
     ui_item 14 '备份清理    管理历史备份 / 隔离目录'
-    ui_item 15 "修复旧 TUIC ALPN    $([ "${RECOVERY_MODE:-0}" = 1 ] && echo '恢复模式不可用' || echo '手动确认后执行')"
     if [ "${RECOVERY_MODE:-0}" = 1 ]; then
       ui_section '恢复模式操作'
-      ui_item 16 '隔离损坏的节点配置（保留文件，不启动服务）'
-      ui_item 17 '重建缺失的主配置 / 服务文件'
+      ui_item 15 '隔离损坏的节点配置（保留文件，不启动服务）'
+      ui_item 16 '重建缺失的主配置 / 服务文件'
     fi
     ui_rule; ui_item 0 '返回主菜单'
     read -r -p '  选择：' choice || return 0
@@ -2508,13 +2502,8 @@ runtime_menu() {
       10) enable_bbr;;11) diagnose_hy2;;12)change_shortcut;;
       13) system_doctor;;
       14) backup_manage;;
-      15) if [ "${RECOVERY_MODE:-0}" = 1 ]; then die '恢复模式下无法修改节点。'; else
-            echo '  为缺少 ALPN 的旧 TUIC 节点补齐 h3；运行中的节点服务会重启。'
-            read -r -p '  确认修复？[y/N] ' target || target=
-            [[ "$target" =~ ^[Yy]$ ]] && repair_tuic_alpn
-          fi;;
-      16) quarantine_config;;
-      17) repair_base_files;;
+      15) quarantine_config;;
+      16) repair_base_files;;
       0) return;;*) die '无效编号。';;
     esac
     pause
@@ -2550,7 +2539,7 @@ quarantine_config() {
     RECOVERY_MODE=1
     RECOVERY_REASON='隔离后仍缺少基础文件或配置校验未通过。'
     RECOVERY_DETAIL=$("$MERURU_BIN" check -c "$MAIN" -C "$CONF" 2>&1 | head -n 5 || true)
-    echo '仍处于恢复模式；请检查是否缺少主配置/服务文件（可用 17 重建）或继续隔离其他坏节点。'
+    echo '仍处于恢复模式；请检查是否缺少主配置/服务文件（可用 16 重建）或继续隔离其他坏节点。'
   fi
 }
 help_menu() {
@@ -2599,7 +2588,7 @@ help_menu() {
          echo '  Hy2 端口跳跃：用 14 → 11 诊断观察 NAT 命中、apply_hop.sh 及防火墙放行。'
          echo '  TLS 错误：检查域名、证书、系统时间及客户端 SNI。'
          echo '  WS 失败：检查 Caddy 运行状态、路径及客户端使用的 443 入口。'
-         echo '  恢复模式下可在 14 → 16 隔离坏节点，或在 14 → 17 重建缺失基础文件。'
+         echo '  恢复模式下可在 14 → 15 隔离坏节点，或在 14 → 16 重建缺失基础文件。'
          echo '  备份过多可在 14 → 14 清理过期备份。'
          echo '  SNI 扫描的屏蔽名单只能辅助判断，不能证明所有国内网络可达。';;
       6) ui_section '路径'
@@ -2940,11 +2929,11 @@ init() {
   ver=$(awk 'NR==1{print $3}' <<<"$ver")
   [[ "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]] && [ "$(printf '%s\n' 1.12.0 "$ver" | sort -V | head -n1)" = 1.12.0 ] || { die '现有内核版本不支持本脚本，需要 sing-box 1.12 或以上。'; return 1; }
   if [ ! -f "$MAIN" ] && { [ -f "$SERVICE" ] || [ -n "$(find "$CONF" "$META" -maxdepth 1 -type f \( -name '*.json' -o -name '*.meta' \) -print -quit 2>/dev/null)" ]; }; then
-    RECOVERY_MODE=1; RECOVERY_REASON='主配置缺失（config.json）'; RECOVERY_DETAIL='请从备份恢复，或进入 14 → 17 重建默认主配置。'
+    RECOVERY_MODE=1; RECOVERY_REASON='主配置缺失（config.json）'; RECOVERY_DETAIL='请从备份恢复，或进入 14 → 16 重建默认主配置。'
     install_manager || return 1; return 0
   fi
   if [ -f "$MAIN" ] && [ ! -f "$SERVICE" ]; then
-    RECOVERY_MODE=1; RECOVERY_REASON='服务文件缺失（meruru.service）'; RECOVERY_DETAIL='请从备份恢复，或进入 14 → 17 重建服务文件。'
+    RECOVERY_MODE=1; RECOVERY_REASON='服务文件缺失（meruru.service）'; RECOVERY_DETAIL='请从备份恢复，或进入 14 → 16 重建服务文件。'
     install_manager || return 1; return 0
   fi
   if [ ! -f "$MAIN" ] || [ ! -f "$SERVICE" ]; then
@@ -2973,7 +2962,7 @@ menu() {
   if [ "${RECOVERY_MODE:-0}" = 1 ]; then
     printf '\n  %b[恢复模式]%b %s\n' "$RED$BOLD" "$OFF" "${RECOVERY_REASON:-配置或服务异常}"
     [ -z "${RECOVERY_DETAIL:-}" ] || sed 's/^/    /' <<<"$RECOVERY_DETAIL"
-    echo '    可进入 14（运行管理）→ 13 一键体检 / 16 隔离坏节点 / 17 重建基础文件，或主菜单 16 → 4 回退脚本。'
+    echo '    可进入 14（运行管理）→ 13 一键体检 / 15 隔离坏节点 / 16 重建基础文件，或主菜单 16 → 4 回退脚本。'
   fi
   ui_section '创建节点'
   ui_item 1 'VLESS        REALITY · Vision'

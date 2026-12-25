@@ -14,7 +14,7 @@ CADDY_BIN="$MERURU_HOME/bin/caddy"
 CADDY_DIR="$MERURU_HOME/caddy"
 CADDY_SERVICE=/etc/systemd/system/meruru-caddy.service
 COMMAND_DIR=/usr/local/bin
-MERURU_VERSION=1.0.16
+MERURU_VERSION=1.0.17
 UPDATE_URL=https://raw.githubusercontent.com/shinkumiyo/itsmeruru/main/meruru
 LEGACY_HOME=/etc/sbx
 LEGACY_SERVICE=/etc/systemd/system/sbx.service
@@ -298,8 +298,8 @@ network_remove_delta() { # Remove only resources present in old and absent in ne
 
 firewall_open() {
   local proto=$1 p=$2 ufwp=${2//-/:} ledger="$MERURU_HOME/firewall-owned.tsv" added mode backend rc result
-  if command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q 'Status: active'; then
-    added=$(ufw show added) || return 1
+  if command -v ufw >/dev/null && LC_ALL=C ufw status 2>/dev/null | grep -q 'Status: active'; then
+    added=$(LC_ALL=C ufw show added) || return 1
     if ! printf '%s\n' "$added" | tr -d "'" | grep -Eq "^ufw allow $ufwp/$proto([[:space:]]|$)"; then
       result=$(LC_ALL=C ufw allow "$ufwp/$proto" comment meruru 2>&1) || { printf '%s\n' "$result" >&2; return 1; }
       printf '%s\n' "$result"
@@ -332,10 +332,28 @@ firewall_close() {
   for backend in ufw firewalld firewalld-permanent firewalld-runtime; do
     grep -Fqx "$backend"$'\t'"$proto"$'\t'"$p" "$ledger" || continue
     case "$backend" in
-      ufw) command -v ufw >/dev/null && ufw delete allow "$ufwp/$proto" || return 1;;
-      firewalld) firewall-cmd --permanent --remove-port="$p/$proto" && firewall-cmd --remove-port="$p/$proto" || return 1;;
-      firewalld-permanent) firewall-cmd --permanent --remove-port="$p/$proto" || return 1;;
-      firewalld-runtime) firewall-cmd --remove-port="$p/$proto" || return 1;;
+      ufw)
+        if ! command -v ufw >/dev/null; then
+          echo "  提示：未找到 ufw，跳过清理 $p/$proto（已从记录移除）。" >&2
+        else
+          LC_ALL=C ufw delete allow "$ufwp/$proto" || return 1
+        fi;;
+      firewalld|firewalld-permanent|firewalld-runtime)
+        if ! command -v firewall-cmd >/dev/null; then
+          echo "  提示：未找到 firewall-cmd，跳过清理 $p/$proto（已从记录移除）。" >&2
+        elif firewall-cmd --state >/dev/null 2>&1; then
+          case "$backend" in
+            firewalld) firewall-cmd --permanent --remove-port="$p/$proto" && firewall-cmd --remove-port="$p/$proto" || return 1;;
+            firewalld-permanent) firewall-cmd --permanent --remove-port="$p/$proto" || return 1;;
+            firewalld-runtime) firewall-cmd --remove-port="$p/$proto" || return 1;;
+          esac
+        elif [ "$backend" = firewalld-runtime ]; then
+          echo "  提示：firewalld 未运行，运行时规则 $p/$proto 已不存在。" >&2
+        elif command -v firewall-offline-cmd >/dev/null; then
+          firewall-offline-cmd --remove-port="$p/$proto" || return 1
+        else
+          echo "  提示：firewalld 未运行且无 firewall-offline-cmd，跳过清理持久规则 $p/$proto（请按需自行检查）。" >&2
+        fi;;
     esac
     awk -F'\t' -v b="$backend" -v p="$p" -v n="$proto" '!($1==b && $2==n && $3==p)' "$ledger" >"$ledger.tmp" && mv "$ledger.tmp" "$ledger" || return 1
   done
@@ -397,7 +415,6 @@ reality_tls() { # private TLS object carries _public only until it is written to
   [ -n "$key" ] && [ -n "$pub" ] || return 1
   jq -cn --arg sn "$sn" --arg key "$key" --arg pub "$pub" --arg sid "$sid" '{enabled:true,server_name:$sn,reality:{enabled:true,handshake:{server:$sn,server_port:443},private_key:$key,short_id:[$sid]},_public:$pub}'
 }
-reality_public() { $MERURU_BIN generate reality-keypair | awk '/PublicKey/{print $2}'; }
 sni_dns_cdn_check() { # A brand-owned hostname is not evidence of brand-owned delivery.
   local d=$1 ip=$2 chain row data next count=0
   chain=$d
@@ -440,7 +457,8 @@ sni_cdn_ip_check() { # 0 not in published Cloudflare IPv4 ranges; 1 match; 2 una
 }
 sni_cdn_ranges_valid() {
   [ -s "$1" ] && awk '
-    {sub(/\r$/, ""); n=split($0,a,"/"); m=split(a[1],b,".");
+    {sub(/\r$/, ""); if ($0 ~ /^[[:space:]]*$/) next;
+     n=split($0,a,"/"); m=split(a[1],b,".");
      if(n!=2 || m!=4 || a[2]!~/^[0-9]+$/ || a[2]>32) exit 1;
      for(i=1;i<=4;i++) if(b[i]!~/^[0-9]+$/ || b[i]>255) exit 1;
      count++}
@@ -466,10 +484,14 @@ test_sni() { # Three TCP samples (median) gate first, then strict TLS/HTTP scree
   ip=$(getent ahostsv4 "$d" 2>/dev/null | awk 'NR==1{print $1}'); [ -n "$ip" ] || { echo '  DNS 解析失败'; return 1; }
   [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || { echo '  DNS 返回的 IPv4 格式无效'; return 1; }
   hdr=$(mktemp); tls=$(mktemp); cert=$(mktemp)
-  # Three fast TCP handshakes give a stable median while still rejecting slow sites before costly TLS work.
+  # Three fast TCP handshakes via curl's %{time_connect} avoid counting shell startup overhead.
+  local t_sec curl_rc
   for sample in 1 2 3; do
-    start_ns=$(date +%s%N); timeout 2 bash -c "exec 3<>/dev/tcp/$ip/443" 2>/dev/null || { rm -f "$hdr" "$tls" "$cert"; echo "  TCP 443 第 ${sample} 次连接失败"; return 1; }; end_ns=$(date +%s%N)
-    samples+=("$(awk -v s="$start_ns" -v e="$end_ns" 'BEGIN {printf "%.3f", (e-s)/1000000}')")
+    t_sec=$(LC_ALL=C curl -4 -sS -I --http1.1 -H 'Connection: close' --noproxy '*' --connect-timeout 2 --max-time 2 -o /dev/null -w '%{time_connect}' "http://$ip:443/" 2>/dev/null); curl_rc=$?
+    if [ "$curl_rc" = 7 ] || [ -z "$t_sec" ] || ! awk -v s="$t_sec" 'BEGIN {exit !(s>0)}'; then
+      rm -f "$hdr" "$tls" "$cert"; echo "  TCP 443 第 ${sample} 次连接失败"; return 1
+    fi
+    samples+=("$(awk -v s="$t_sec" 'BEGIN {printf "%.3f", s*1000}')")
   done
   ms=$(printf '%s\n' "${samples[@]}" | sort -n | sed -n '2p')
   SNI_LAST_RTT=$ms; SNI_LAST_IP=$ip
@@ -489,7 +511,9 @@ test_sni() { # Three TCP samples (median) gate first, then strict TLS/HTTP scree
     echo '  Cloudflare 官方网段数据不可用，暂不判定；保留已有记录'; return 6
   fi
   # Pin HTTP and OpenSSL verification to the same resolved IPv4; do not follow redirects to another host.
-  tls_seconds=$(curl -4 -fsSI --http2 --tlsv1.3 --noproxy '*' --resolve "$d:443:$ip" --connect-timeout 2 --max-time 6 -o "$hdr" -w '%{time_appconnect}' "https://$d/" 2>/dev/null) || { rm -f "$hdr" "$tls" "$cert"; echo '  HTTPS / HTTP2 连接失败'; return 1; }
+  # Omit -f so valid TLS 1.3 + H2 endpoints returning 403/404/405 on HEAD are not falsely rejected.
+  tls_seconds=$(LC_ALL=C curl -4 -sSI --http2 --tlsv1.3 --noproxy '*' --resolve "$d:443:$ip" --connect-timeout 2 --max-time 6 -o "$hdr" -w '%{time_appconnect}' "https://$d/" 2>/dev/null)
+  if ! grep -q '^HTTP/' "$hdr" 2>/dev/null; then rm -f "$hdr" "$tls" "$cert"; echo '  HTTPS / HTTP2 连接失败'; return 1; fi
   SNI_LAST_REDIRECT=$(sni_redirect_summary "$hdr")
   if [[ "$tls_seconds" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
     SNI_LAST_TLS_MS=$(awk -v s="$tls_seconds" 'BEGIN {if (s>0) printf "%.3f", s*1000}')
@@ -537,8 +561,12 @@ sni_record_candidate() { # domain, category, source, human-readable purpose; rep
     if [ -n "$previous" ]; then
       IFS=$'\t' read -r old_d old_category old_source old_purpose old_ip old_rtt old_verified <<<"$previous"
       if [ -n "$old_category" ] && [ -n "$old_source" ] && [ -n "$old_purpose" ]; then
-        category=$old_category; purpose=$old_purpose
-        if [ "$old_source" != popular-owned ] || [ "$source" != popular-verified ]; then source=$old_source; fi
+        if [ "$old_source" = legacy-list ] && [ "$source" != legacy-list ]; then
+          :
+        else
+          category=$old_category; purpose=$old_purpose
+          if [ "$old_source" != popular-owned ] || [ "$source" != popular-verified ]; then source=$old_source; fi
+        fi
       fi
     fi
   fi
@@ -555,9 +583,16 @@ sni_cn_reachability() { # 0: absent from the maintained mainland-China block lis
   # Google is known to be subject to SNI filtering in China.
   case "$d" in google.com|*.google.com) return 1;; esac
   mkdir -p "$MERURU_HOME"
-  if ! sni_cn_list_valid "$cache" || [ "$(find "$cache" -mtime +7 -print 2>/dev/null)" ]; then
-    tmp=$(mktemp)
-    curl -fsSL --connect-timeout 8 --max-time 35 --max-filesize 10000000 'https://github.com/Loyalsoldier/cn-blocked-domain/raw/release/domains.txt' -o "$tmp" 2>/dev/null && sni_cn_list_valid "$tmp" && mv "$tmp" "$cache" || { rm -f "$tmp"; return 2; }
+  if ! sni_cn_list_valid "$cache" || [ -n "$(find "$cache" -mtime +7 -print 2>/dev/null)" ]; then
+    [ "${SNI_CN_FETCH_FAILED:-0}" = 0 ] || return 2
+    tmp=$(mktemp "$MERURU_HOME/.cn-list.XXXXXX") || return 2
+    if ! { curl -fsSL --connect-timeout 8 --max-time 35 --max-filesize 10000000 'https://github.com/Loyalsoldier/cn-blocked-domain/raw/release/domains.txt' -o "$tmp.raw" 2>/dev/null && tr -d '\r' <"$tmp.raw" >"$tmp" && sni_cn_list_valid "$tmp" && mv "$tmp" "$cache"; }; then
+      rm -f "$tmp" "$tmp.raw"; SNI_CN_FETCH_FAILED=1; return 2
+    fi
+    rm -f "$tmp.raw"
+  elif grep -q $'\r' "$cache" 2>/dev/null; then
+    tmp=$(mktemp "$MERURU_HOME/.cn-list.XXXXXX") || return 2
+    tr -d '\r' <"$cache" >"$tmp" && mv "$tmp" "$cache" || { rm -f "$tmp"; return 2; }
   fi
   candidate=$d
   while :; do
@@ -628,11 +663,11 @@ sni_hot_listed_allowed() { # Website availability data does not establish SNI ce
 sni_brand_asn_check() { # RIPE RIS route origin: evidence of network operator, not proof of exclusive CDN.
   local ip=$1 expected=$2 data prefix
   data=$(curl -fsSG --connect-timeout 4 --max-time 8 --max-filesize 2000000 'https://stat.ripe.net/data/network-info/data.json' --data-urlencode "resource=$ip" 2>/dev/null) || return 2
-  jq -e '.data.asns | type=="array" and length==1 and (.[0]|type=="number")' <<<"$data" >/dev/null 2>&1 || return 2
+  jq -e '.data.asns | type=="array" and length==1 and ((.[0]|type=="string") or (.[0]|type=="number"))' <<<"$data" >/dev/null 2>&1 || return 2
   prefix=$(jq -r '.data.prefix // empty' <<<"$data")
   [[ "$prefix" =~ ^[0-9.]+/[0-9]+$ ]] || return 2
   sni_ip_in_prefixes "$ip" <(printf '%s\n' "$prefix") || return 2
-  jq -e --argjson a "$expected" '.data.asns[0]==$a' <<<"$data" >/dev/null 2>&1 || return 1
+  jq -e --arg a "$expected" '(.data.asns[0]|tostring)==$a' <<<"$data" >/dev/null 2>&1 || return 1
 }
 sni_owner_cache() { # Fresh official provider IP ranges, with no stale fallback.
   local family=$1 dir="$MERURU_HOME/sni-owner" tmp page url
@@ -732,9 +767,10 @@ sni_probe() { # Explicit selection/revalidation always bypasses discovery's fail
   printf '%s\t%s\t%s\t%s\t%s\n' "$(date -Is)" "$source" "$d" "$result" "$(tr '\t\r\n' '   ' <<<"$detail")" >>"$SNI_ARCHIVE"
   return "$rc"
 }
-sni_domain_sane() { # conservative prefilter: a domain must still pass live TLS/CDN checks afterwards
+sni_domain_sane() { # conservative prefilter: match DNS labels so words like essex/sloan/downloads are not rejected
   local d=${1,,}
-  [[ "$d" =~ (casino|bet|poker|bingo|slot|gambl|adult|porn|sex|escort|xxx|crypto|coin|token|nft|forex|trade|broker|bank|pay|wallet|loan|credit|insurance|ads|adserver|analytics|track|telemetry|click|short|bit\.ly|tinyurl|dyn|ddns|duckdns|no-ip|blogspot|wordpress|wixsite|weebly|github\.io) ]] && return 1
+  [[ "$d" =~ (^|[.-])(casino|bet[0-9]*|poker|bingo|slot|adult|sex|xxx|crypto|coin|token|nft|forex|trade|broker|bank|pay|wallet|loan|credit|insurance|ads|adserver|analytics|track|telemetry|click|short|dyn|ddns)($|[.-]) ]] && return 1
+  [[ "$d" =~ (gambl|porn|escort|bit\.ly|tinyurl|duckdns|no-ip|blogspot|wordpress|wixsite|weebly|github\.io) ]] && return 1
   [[ "$d" =~ ^(www\.)?(google|gstatic|facebook|instagram|youtube|microsoft|apple|icloud|yahoo|cloudflare|amazonaws|amazon|netflix)\. ]] && return 1
   return 0
 }
@@ -801,14 +837,16 @@ select_or_discover_sni() { # $1 category, $2 user-facing source name, $3 discove
   select_candidate_sni "$category" || { die "检测完成后仍没有可用的${category}候选。可返回 12 → 3 直接粘贴自定义域名。"; return 1; }
 }
 select_reality_sni() {
-  local geo choice own_domain cn_rc
-  unset SNI_CF_FETCH_FAILED
+  local geo choice own_domain cn_rc owner_rc
+  unset SNI_CF_FETCH_FAILED SNI_CN_FETCH_FAILED SNI_GOOGLE_OWNER_FAILED SNI_MS_OWNER_FAILED
   ui_title '选择 SNI'
   geo=$(curl -fsS --max-time 4 https://ipapi.co/country_name/ 2>/dev/null || true)
+  [ -n "$geo" ] || geo=$(curl -fsS --max-time 4 https://ipwho.is/ 2>/dev/null | jq -r '.country // empty' 2>/dev/null || true)
+  [ -n "$geo" ] || geo=$(curl -fsS --max-time 4 https://ipinfo.io/json 2>/dev/null | jq -r '.country // empty' 2>/dev/null || true)
   echo "服务器位置：${geo:-未知}。筛查未实测国内网络，建节点后需从国内测试该节点。"
-  ui_section '候选库 · 冷门按 RTT / 热门兼顾历史稳定性，选中后复测'
-  ui_item 1 '冷门可信    优先 · 当地机构与站点'
-  ui_item 2 '热门可信    备选 · 品牌多入口 / 延迟与稳定性'
+  ui_section '候选库 · 推荐冷门可信（按 RTT），热门可选（兼顾历史稳定性）'
+  ui_item 1 '冷门可信    推荐 · 当地机构与站点'
+  ui_item 2 '热门可信    可选 · 品牌多入口 / 延迟与稳定性'
   ui_item 3 '自定义域名  选择已导入 / 添加新域名'
   own_domain=$(cat "$CADDY_DIR/domain" 2>/dev/null || true)
   ui_section '自有与手动'
@@ -828,11 +866,17 @@ select_reality_sni() {
        DOMAIN=$own_domain
        test_sni "$DOMAIN" official || { die '自有域名尚未通过 HTTPS 检测；请运行 journalctl -u meruru-caddy.service -n 80 --no-pager 查看证书日志，签发完成后重试。'; return 1; };;
     5) read -r -p 'SNI 域名：' DOMAIN
+       DOMAIN=$(tr -d '[:space:]' <<<"${DOMAIN,,}"); DOMAIN=${DOMAIN%.}
+       [[ "$DOMAIN" =~ ^[a-z0-9.-]+$ && "$DOMAIN" == *.* && "$DOMAIN" != *..* ]] || { die '域名格式无效，已取消创建。'; return 1; }
        cn_rc=0; sni_cn_reachability "$DOMAIN" || cn_rc=$?
        if [ "$cn_rc" = 1 ] && sni_hot_listed_allowed "$DOMAIN"; then
-         echo '  命中网站屏蔽名单；该域名 SNI 在国内是否受阻需实测。'
+         echo '  命中网站屏蔽名单；该域名 SNI 在国内是否受阻需实测，将核验品牌网络归属。'
        elif [ "$cn_rc" != 0 ]; then die '该域名命中屏蔽名单或名单不可用，已取消创建。'; return 1; fi
-       test_sni "$DOMAIN" || { die '测试未通过，已取消创建。'; return 1; };;
+       test_sni "$DOMAIN" || { die '测试未通过，已取消创建。'; return 1; }
+       if [ "$cn_rc" = 1 ]; then
+         owner_rc=0; sni_hot_owner_check "$DOMAIN" "$SNI_LAST_IP" || owner_rc=$?
+         if [ "$owner_rc" != 0 ]; then die '该域名命中屏蔽名单且未通过品牌网络归属核验，已取消创建。'; return 1; fi
+       fi;;
     *) return 1;; esac
   echo "已选择 SNI：$DOMAIN"
 }
@@ -867,16 +911,20 @@ sni_institution_discovery() {
     read -r -p '请输入国家代码（例如 US，可留空）：' country
     [ -n "$city" ] || { die '未提供城市。'; return; }
   fi
-  local region tier filter rows tmp seen source cached=0 snapshot
+  local region tier filter rows tmp seen source cached=0 snapshot oa_city oa_region
+  unset SNI_CF_FETCH_FAILED SNI_CN_FETCH_FAILED SNI_GOOGLE_OWNER_FAILED SNI_MS_OWNER_FAILED
   region=$(jq -r '.region // empty' <<<"$geo" 2>/dev/null)
   [[ "$country" =~ ^[A-Za-z]{2}$ ]] || { read -r -p '国家代码（如 US）：' country; }
   [[ "$country" =~ ^[A-Za-z]{2}$ ]] || { die '国家代码无效。'; return 1; }; country=${country^^}
+  oa_city=${city//\\/}; oa_city=${oa_city//\"/}
+  oa_region=${region//\\/}; oa_region=${oa_region//\"/}
   echo "可信来源：OpenAlex + ROR 机构 + PeeringDB 数据中心官网。位置：$city, $country"
   echo "历史复测 → 同城 → 同地区 → 同国家；合格 10 个即停止，最多实测 $max 个。"
   echo "机构位置仅决定顺序，最终仍要求三次 TCP 握手中位数 ≤ ${SNI_MAX_RTT_MS}ms。"
   read -r -p '确认开始扫描？[Y/n] ' confirm || return 1; [[ -z "$confirm" || "$confirm" =~ ^[Yy]$ ]] || return
   sni_archive_begin cold-local || { die '无法创建扫描归档，未开始扫描。'; return 1; }
   SNI_SCAN_SCOPE="$city/$country"
+  sni_normalize_db || { die '候选库标准化失败，未开始扫描。'; return 1; }
   tmp=$(mktemp -d); seen="$tmp/seen"; touch "$seen"
   snapshot="$tmp/previous"; [ ! -s "$MERURU_HOME/sni-candidates.tsv" ] || cp "$MERURU_HOME/sni-candidates.tsv" "$snapshot"
   if [ -s "$snapshot" ]; then
@@ -893,7 +941,7 @@ sni_institution_discovery() {
   for tier in city region country; do
     [ "$passed" -lt 10 ] && [ "$tested" -lt "$max" ] || break
     [ "$tier" != region ] || [ -n "$region" ] || continue
-    case "$tier" in city) filter="country_code:$country,geo.city:$city";; region) filter="country_code:$country,geo.region:$region";; country) filter="country_code:$country";; esac
+    case "$tier" in city) filter="country_code:$country,geo.city:\"$oa_city\"";; region) filter="country_code:$country,geo.region:\"$oa_region\"";; country) filter="country_code:$country";; esac
     echo; echo "── 地域层级：$tier（$city / ${region:-无地区信息} / $country）──"
     rows="$tmp/$tier.tsv"; : >"$rows"
     data=$(curl -fsS --connect-timeout 5 --max-time 20 -G 'https://api.openalex.org/institutions' --data-urlencode "filter=$filter" --data-urlencode 'sort=cited_by_count:desc' --data-urlencode 'per-page=100' 2>/dev/null)
@@ -914,8 +962,9 @@ sni_institution_discovery() {
     # Interleave registries so an early success limit does not starve later sources.
     awk -F'\t' 'BEGIN{OFS="\t"} {print ++seen[$2],$0}' "$rows" | sort -t$'\t' -k1,1n -s | cut -f2- >"$rows.mixed" && mv "$rows.mixed" "$rows"
     while IFS=$'\t' read -r url source name; do
-      host=$(sed -E 's#^https?://([^/:]+).*#\1#' <<<"$url" | tr '[:upper:]' '[:lower:]')
-      [[ "$host" =~ ^[a-z0-9.-]+$ && "$host" != *.cn && "$host" != cn ]] || continue
+      host=$(tr -d '[:space:]' <<<"$url" | sed -E 's~^([a-zA-Z][a-zA-Z0-9+.-]*:)?//~~; s~[/?#].*$~~; s~:[0-9]+$~~' | tr '[:upper:]' '[:lower:]')
+      host=${host%.}
+      [[ "$host" =~ ^[a-z0-9.-]+$ && "$host" == *.* && "$host" != *..* && "$host" != *.cn && "$host" != cn ]] || continue
       sni_domain_sane "$host" || continue
       grep -Fqx "$host" "$seen" && continue; echo "$host" >>"$seen"
       if sni_cached_failure "$host"; then cached=$((cached+1)); printf '%s\t%s\t%s\tcached\trecent failure\n' "$(date -Is)" "$source" "$host" >>"$SNI_ARCHIVE"; continue; fi
@@ -928,41 +977,6 @@ sni_institution_discovery() {
   rm -rf "$tmp"; unset SNI_SCAN_SCOPE; sni_sort_active
   echo "完成：实测 $tested，合格 $passed，跳过缓存失败 $cached。候选按 RTT 排序。"
 }
-sni_mirror_discovery() { # extracts domains only from official distribution mirror directories, never from IP enumeration
-  local source data host tested=0 passed=0 max=40 list="$MERURU_HOME/sni_candidates.txt"
-  echo -e "${YEL}可信下载基础设施来源：Ubuntu / Debian 官方镜像目录。最多测试 $max 个去重域名。${OFF}"
-  echo '这些是公开登记的镜像与下载基础设施，不是随机小站；仍会逐项执行 TLS、H2、X25519、CDN 与延迟筛选。'
-  read -r -p '确认开始扫描？[Y/n] ' confirm || return 1; [[ -z "$confirm" || "$confirm" =~ ^[Yy]$ ]] || return; sni_archive_begin mirrors || return 1
-  mkdir -p "$MERURU_HOME"; touch "$list"
-  for source in 'https://launchpad.net/ubuntu/+archivemirrors' 'https://www.debian.org/mirror/list'; do
-    echo "读取官方目录：$source"
-    data=$(curl -fsSL --max-time 20 "$source" 2>/dev/null || true); [ -n "$data" ] || continue
-    while IFS= read -r host; do
-      [[ "$host" =~ ^[a-z0-9.-]+$ ]] || continue
-      tested=$((tested+1)); echo -e "\n${CYA}[$tested/$max] $host${OFF}"
-      SNI_CATEGORY=热门可信; SNI_PURPOSE="Ubuntu / Debian 官方镜像目录登记的常用下载基础设施"; if sni_probe "$host" mirrors; then passed=$((passed+1)); fi
-      [ "$tested" -ge "$max" ] && break 2
-    done < <(grep -Eo 'https?://[A-Za-z0-9._-]+' <<<"$data" | sed -E 's#https?://##' | tr '[:upper:]' '[:lower:]' | sort -u)
-  done
-  sort -u -o "$list" "$list"
-  echo -e "${GRN}完成：测试 $tested 个，新增 $passed 个候选。${OFF}"
-  echo "候选库：$list"
-}
-sni_tranco_search() { # historical function name; Majestic is deliberately the ranking source used in production
-  local label=$1 low=$2 high=$3 data host tested=0 passed=0 max=40 majestic
-  echo -e "${YEL}$label：从 Majestic Million 排名 $low–$high 进行技术研究，最多实测 $max 个。${OFF}"
-  echo '注意：排名不代表站点可信；通过项只写入扫描归档，不会自动加入活跃 SNI 候选库。'
-  read -r -p '确认开始扫描？[Y/n] ' confirm || return 1; [[ -z "$confirm" || "$confirm" =~ ^[Yy]$ ]] || return; sni_archive_begin "majestic-$low-$high" || return 1
-  majestic=$(curl -fsSL -A 'Mozilla/5.0 (compatible; MERURU/1.0)' --max-time 120 https://downloads.majestic.com/majestic_million.csv 2>/dev/null || true)
-  grep -qE '^GlobalRank,' <<<"$majestic" || { die 'Majestic Million 未返回有效 CSV；请检查 downloads.majestic.com 的访问。'; return; }
-  data=$(awk -F, 'NR>1 && $1 ~ /^[0-9]+$/ {d=$3; gsub(/"/, "", d); print $1 "," d}' <<<"$majestic")
-  while IFS= read -r host; do
-    [[ "$host" =~ ^[a-z0-9.-]+$ ]] || continue; sni_domain_sane "$host" || continue; tested=$((tested+1)); echo -e "\n${CYA}[$tested/$max] $host${OFF}"
-    sni_probe "$host" "majestic-$low-$high" && passed=$((passed+1)); [ "$tested" -ge "$max" ] && break
-  done < <(awk -F, -v lo="$low" -v hi="$high" '$1>=lo && $1<=hi {d=$2; gsub(/^https?:\/\//,"",d); sub(/\/.*$/, "", d); if (d ~ /^[A-Za-z0-9.-]+$/) print tolower(d)}' <<<"$data" | { command -v shuf >/dev/null && shuf -n "$max" || head -n "$max"; })
-  [ "$tested" -gt 0 ] || { die "Majestic 排名中没有符合业务预筛选的 $low–$high 候选。"; return; }
-  echo -e "${GRN}完成：测试 $tested 个，新增/确认 $passed 个候选。归档：$SNI_ARCHIVE${OFF}"
-}
 sni_hot_expand_official() { # Only exact approved vendor suffixes; no random rankings or IP scanning.
   local pool=$1 url body host
   for url in https://www.apple.com/ https://support.apple.com/ https://www.microsoft.com/ https://www.google.com/ https://www.tesla.com/ https://www.intel.com/ https://www.nvidia.com/ https://www.hp.com/ https://www.cisco.com/; do
@@ -974,7 +988,7 @@ sni_hot_expand_official() { # Only exact approved vendor suffixes; no random ran
   done
 }
 sni_hot_discovery() { # Brand suffix plus official provider IP-range evidence required.
-  local item host purpose category source ip rtt verified confirm tested=0 passed=0 total pool cached=0 unsupported=0 passed_file
+  local item host purpose category source ip rtt verified confirm scope_ip cn_rc tested=0 passed=0 total pool cached=0 unsupported=0 passed_file
   echo -e "${YEL}热门可信候选：检测知名企业的官方入口，不使用随机排名站点或来源不明域名。${OFF}"
   echo '排除 Google 已知 SNI 屏蔽域名；部分品牌网站名单命中时标记风险并继续检测。'
   echo '仍需通过 TLS、H2、X25519、第三方 CDN 与 RTT 筛查。'
@@ -983,7 +997,8 @@ sni_hot_discovery() { # Brand suffix plus official provider IP-range evidence re
   echo '网络证据不能证明完全不存在共享 CDN 或域名前置；用途描述不是流量画像保证。'
   echo '屏蔽名单不等于国内实测；建节点后请在实际国内网络测试连接。'
   read -r -p '确认开始扫描？[Y/n] ' confirm || return 1; [[ -z "$confirm" || "$confirm" =~ ^[Yy]$ ]] || return; sni_archive_begin popular-owned || return 1
-  SNI_SCAN_SCOPE="popular/$(public_ip)"
+  scope_ip=$(public_ip 2>/dev/null) || scope_ip=unknown
+  SNI_SCAN_SCOPE="popular/$scope_ip"
   pool=$(mktemp)
   passed_file=$(mktemp) || { rm -f "$pool"; return 1; }
   cat >"$pool" <<'EOF'
@@ -1030,7 +1045,6 @@ developer.microsoft.com	Microsoft 开发者中心
 download.microsoft.com	Microsoft 官方软件下载入口
 www.xbox.com	Microsoft Xbox 官方网站
 www.surface.com	Microsoft Surface 官方入口
-www.tesla.com	Tesla 电动车与能源官网
 ir.tesla.com	Tesla 官方投资者信息
 developer.tesla.com	Tesla 官方开发者入口
 support.hp.com	HP 官方技术支持
@@ -1047,10 +1061,8 @@ docs.amd.com	AMD 官方技术文档
 docs.oracle.com	Oracle 官方技术文档
 dev.java	Oracle Java 官方开发者资源
 www.java.com	Java 官方网站
-www.ibm.com	IBM 企业产品与技术官网
 community.ibm.com	IBM 官方技术社区
 developer.ibm.com	IBM 开发者中心
-www.cisco.com	Cisco 企业网络官网
 developer.cisco.com	Cisco DevNet 开发者中心
 community.cisco.com	Cisco 官方技术社区
 www.redhat.com	Red Hat 官方网站
@@ -1087,7 +1099,7 @@ www.google.com	Google 官方网站
 support.google.com	Google 官方帮助中心
 developers.google.com	Google 官方开发者中心
 EOF
-  unset SNI_GOOGLE_OWNER_FAILED SNI_MS_OWNER_FAILED
+  unset SNI_CF_FETCH_FAILED SNI_CN_FETCH_FAILED SNI_GOOGLE_OWNER_FAILED SNI_MS_OWNER_FAILED
   echo '  从厂商官网获取新增入口，并检查官方网络范围 …'
   sni_hot_expand_official "$pool"
   # One brand may have many entries; deduplicate hostnames before measuring.
@@ -1113,21 +1125,24 @@ EOF
   while IFS=$'\t' read -r host category source purpose ip rtt verified; do
     grep -Fqx "$host" "$passed_file" || continue
     printf '  %s · %sms · %s\n' "$host" "$rtt" "$purpose"
-    sni_cn_reachability "$host" || echo '    名单命中：SNI 是否受阻需在国内实测。'
+    cn_rc=0; sni_cn_reachability "$host" || cn_rc=$?
+    [ "$cn_rc" != 1 ] || echo '    名单命中：SNI 是否受阻需在国内实测。'
+    [ "$cn_rc" != 2 ] || echo '    屏蔽名单当前不可用，请稍后复测确认。'
     sni_history_summary "$host"
   done < <(sni_recommended_rows hot)
   rm -f "$passed_file"
 }
 sni_import() {
-  local raw host tested=0 passed=0 category; local -a domains=()
+  local raw host tested=0 passed=0 category confirm; local -a domains=()
   read -r -p '输入域名（多个请用英文逗号分隔）：' raw; [ -n "$raw" ] || return
   IFS=',' read -r -a domains <<<"$raw"; [ "${#domains[@]}" -gt 0 ] || return
   ui_section '保存类别'; ui_item 1 '冷门可信'; ui_item 2 '热门可信'; read -r -p '保存类别 [1]：' category; [ "$category" = 2 ] && SNI_CATEGORY=热门可信 || SNI_CATEGORY=冷门可信
   read -r -p '用途说明（可留空）：' SNI_PURPOSE; SNI_PURPOSE=${SNI_PURPOSE:-用户手动导入的可信域名}
   read -r -p '确认开始扫描？[Y/n] ' confirm || return 1; [[ -z "$confirm" || "$confirm" =~ ^[Yy]$ ]] || return; sni_archive_begin import || return 1
   for host in "${domains[@]}"; do
-    host=$(sed -E 's~^[a-zA-Z][a-zA-Z0-9+.-]*://~~; s~[/?#].*$~~' <<<"$host" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')
-    [[ "$host" =~ ^[a-z0-9.-]+$ ]] || { echo "跳过无效域名：$host"; continue; }
+    host=$(tr -d '[:space:]' <<<"$host" | sed -E 's~^([a-zA-Z][a-zA-Z0-9+.-]*:)?//~~; s~[/?#].*$~~; s~:[0-9]+$~~' | tr '[:upper:]' '[:lower:]')
+    host=${host%.}
+    [[ "$host" =~ ^[a-z0-9.-]+$ && "$host" == *.* && "$host" != *..* ]] || { echo "跳过无效域名：$host"; continue; }
     tested=$((tested+1)); sni_probe "$host" import && passed=$((passed+1))
   done
   sni_sort_active; echo "完成：测试 $tested，已通过 $passed；已按 RTT 同步排序。"
@@ -1209,13 +1224,14 @@ sni_archive_manage() { # Candidate viewing belongs to item 4; this action only r
   esac
 }
 sni_revalidate() { # Build a fresh database: failures disappear, successes retain their class/purpose and fresh RTT.
-  local db="$MERURU_HOME/sni-candidates.tsv" bak="$MERURU_HOME/sni-candidates.previous.tsv" d category source purpose ip rtt verified
+  local db="$MERURU_HOME/sni-candidates.tsv" bak="$MERURU_HOME/sni-candidates.previous.tsv" d category source purpose ip rtt verified confirm rc
+  unset SNI_CF_FETCH_FAILED SNI_CN_FETCH_FAILED SNI_GOOGLE_OWNER_FAILED SNI_MS_OWNER_FAILED
   sni_normalize_db; [ -s "$db" ] || { echo '暂无候选。'; return; }; read -r -p '确认重新验证全部候选？[Y/n] ' confirm || return 1; [[ -z "$confirm" || "$confirm" =~ ^[Yy]$ ]] || return
   sni_archive_begin revalidate && cp "$db" "$bak" || return 1
   # Update each result in place; interruption must not discard all untested candidates.
   while IFS=$'\t' read -r d category source purpose ip rtt verified; do
     echo -e "${CYA}复测：$d（原 RTT ${rtt}ms）${OFF}"; SNI_CATEGORY="$category"; SNI_PURPOSE="$purpose"
-    if SNI_REMOVE_FAILED=1 sni_probe "$d" "$source"; then :; else local rc=$?; if [ "$rc" = 6 ] || [ "$rc" = 7 ] || [ "$rc" = 8 ] || [ "$rc" = 9 ]; then echo '  筛查或保存暂不可用，保留旧记录。'; else echo '  已从活跃候选中移除。'; fi; fi
+    if SNI_REMOVE_FAILED=1 sni_probe "$d" "$source"; then :; else rc=$?; if [ "$rc" = 6 ] || [ "$rc" = 7 ] || [ "$rc" = 8 ] || [ "$rc" = 9 ]; then echo '  筛查或保存暂不可用，保留旧记录。'; else echo '  已从活跃候选中移除。'; fi; fi
   done <"$bak"
   rm -f "$bak"; sni_sort_active; echo '复测完成：不合格项已移除，筛查暂不可用的旧记录保留；详情见本次归档。'
 }
@@ -1228,8 +1244,8 @@ sni_scanner_menu() {
     echo '  国内可达性未实测：请在实际国内网络测试建好的节点。'
     echo
     ui_section '发现与导入'
-    ui_item 1 '冷门搜索    优先 · 本地可信多源 / 历史复测'
-    ui_item 2 '热门搜索    备选 · 官方品牌站点'
+    ui_item 1 '冷门搜索    推荐 · 本地可信多源 / 历史复测'
+    ui_item 2 '热门搜索    可选 · 官方品牌站点'
     ui_item 3 '自定义导入  直接粘贴多个域名'
     echo
     ui_section '候选管理'
@@ -1244,7 +1260,7 @@ sni_scanner_menu() {
     ui_item 0 '返回主菜单'
     echo
     read -r -p '> ' x || return 0
-    unset SNI_CF_FETCH_FAILED
+    unset SNI_CF_FETCH_FAILED SNI_CN_FETCH_FAILED SNI_GOOGLE_OWNER_FAILED SNI_MS_OWNER_FAILED
     case "$x" in
       1)sni_institution_discovery;;2)sni_hot_discovery;;3)sni_import;;4)sni_view;;5)sni_revalidate;;6)sni_candidate_manage;;
       7) read -r -p "RTT 阈值（5–200ms，当前 ${SNI_MAX_RTT_MS}）：" y || return 0
@@ -1378,11 +1394,6 @@ add_ss() {
   jq -n --arg tag "$NAME" --argjson p "$PORT" --arg pass "$pass" '{inbounds:[{type:"shadowsocks",tag:$tag,listen:"::",listen_port:$p,method:"2022-blake3-aes-128-gcm",password:$pass}]}' >"$f"
   jq -n --arg name "$NAME" --arg type shadowsocks --argjson port "$PORT" --arg password "$pass" '{name:$name,type:$type,port:$port,password:$password}' >"$META/$NAME.meta"; if check_commit "$f"; then show_node "$NAME"; else rm -f "$META/$NAME.meta"; fi
 }
-add_tunnel_manual() {
-  ask_common || { die 'Invalid or duplicate name/port.'; return; }; read -r -p 'Destination host/IP: ' DST; read -r -p 'Destination port: ' DP; port "$DP" && [ -n "$DST" ] || { die 'Bad destination.'; return; }; local f="$CONF/$NAME.json"
-  jq -n --arg tag "$NAME" --argjson p "$PORT" --arg dst "$DST" --argjson dp "$DP" '{inbounds:[{type:"direct",tag:$tag,listen:"::",listen_port:$p,override_address:$dst,override_port:$dp}]}' >"$f"
-  jq -n --arg name "$NAME" --arg type direct --argjson port "$PORT" --arg host "$DST" --argjson target_port "$DP" '{name:$name,type:$type,port:$port,host:$host,target_port:$target_port}' >"$META/$NAME.meta"; if check_commit "$f"; then show_node "$NAME"; else rm -f "$META/$NAME.meta"; fi
-}
 strip_hy2_hopping_query() { # Keep a forwarded Hy2 URI on the line server's one listening port.
   local suffix=$1 query fragment part rebuilt= first=1
   [[ "$suffix" = \?* ]] || { printf '%s' "$suffix"; return; }
@@ -1401,7 +1412,7 @@ parse_standard_landing_uri() { # Parses VLESS / AnyTLS / TUIC / Hy2 and retains 
   body=${uri#*://}; nofrag=${body%%\#*}; fragment=
   [ "$nofrag" != "$body" ] && fragment="#${body#*\#}"; authority=${nofrag%%\?*}
   [ "$authority" != "$nofrag" ] && VLESS_SUFFIX="?${nofrag#*\?}${fragment}" || VLESS_SUFFIX="$fragment"
-  [[ "$authority" = *@* ]] || return 1; VLESS_AUTH=${authority%@*}; endpoint=${authority#*@}; endpoint=${endpoint%/}
+  [[ "$authority" = *@* ]] || return 1; VLESS_AUTH=${authority%@*}; endpoint=${authority##*@}; endpoint=${endpoint%/}
   if [[ "$endpoint" =~ ^\[([^]]+)\]:([0-9]+)(-([0-9]+))?$ ]]; then VLESS_HOST=${BASH_REMATCH[1]}; VLESS_PORT=${BASH_REMATCH[2]}; range=${BASH_REMATCH[4]:-}
   elif [[ "$endpoint" =~ ^([^:]+):([0-9]+)(-([0-9]+))?$ ]]; then VLESS_HOST=${BASH_REMATCH[1]}; VLESS_PORT=${BASH_REMATCH[2]}; range=${BASH_REMATCH[4]:-}
   else return 1; fi
@@ -1525,13 +1536,6 @@ show_nodes() {
   local x
   node_picker || return
   show_node "$NODE_SELECTED"
-}
-cleanup_node_resources() { # $1 safe node filename; leaves config/meta removal to its caller
-  local n=$1 m="$META/$1.meta" type p hop
-  [ -f "$m" ] || return 1; type=$(jq -r .type "$m"); p=$(jq -r .port "$m"); hop=$(jq -r '.hop // empty' "$m")
-  case "$type" in vless-ws) :;; hysteria2|tuic) firewall_close udp "$p";; *) firewall_close tcp "$p"; firewall_close udp "$p";; esac
-  [ -z "$hop" ] || hop_remove "$hop" "$p"
-  rm -f "$CONF/$n.json" "$META/$n.meta" "$MERURU_HOME/certs/$n.crt" "$MERURU_HOME/certs/$n.key"
 }
 delete_node() {
   local choice confirm n
@@ -1728,39 +1732,80 @@ change_node() {
   case "$x" in
    1) read -r -p "新端口（当前 $old）：" new; port "$new" && ! port_busy "$new" "$n" || { transaction_end; die '端口无效或已被其他服务占用。'; return; }
       [ "$new" != "$old" ] || { transaction_end; echo '端口未变化。'; return 0; }
-      jq --argjson p "$new" '.inbounds[0].listen_port=$p' "$f" >"$f.tmp" && mv "$f.tmp" "$f"; jq --argjson p "$new" '.port=$p' "$m" >"$m.tmp" && mv "$m.tmp" "$m"
+      if ! { jq --argjson p "$new" '.inbounds[0].listen_port=$p' "$f" >"$f.tmp" && mv "$f.tmp" "$f" && jq --argjson p "$new" '.port=$p' "$m" >"$m.tmp" && mv "$m.tmp" "$m"; }; then
+        rm -f "$f.tmp" "$m.tmp"; transaction_restore; transaction_end; die '端口配置写入失败。'; return 1
+      fi
       update_transaction "$n" || return
       ;;
    2) case "$type" in
-        vless|vless-ws) new=$(uuid); jq --arg v "$new" '.inbounds[0].users[0].uuid=$v' "$f" >"$f.tmp" && mv "$f.tmp" "$f"; jq --arg v "$new" '.uuid=$v' "$m" >"$m.tmp" && mv "$m.tmp" "$m";;
-        tuic) new=$(uuid); target=$(openssl rand -base64 18 | tr -d '=+/\n' | head -c 18); jq --arg u "$new" --arg p "$target" '.inbounds[0].users[0].uuid=$u | .inbounds[0].users[0].password=$p' "$f" >"$f.tmp" && mv "$f.tmp" "$f"; jq --arg u "$new" --arg p "$target" '.uuid=$u | .password=$p' "$m" >"$m.tmp" && mv "$m.tmp" "$m";;
-        shadowsocks) new=$(openssl rand -base64 16 | tr -d '\n'); jq --arg p "$new" '.inbounds[0].password=$p' "$f" >"$f.tmp" && mv "$f.tmp" "$f"; jq --arg p "$new" '.password=$p' "$m" >"$m.tmp" && mv "$m.tmp" "$m";;
-        anytls|hysteria2|trojan) new=$(openssl rand -base64 24 | tr -d '=+/\n' | head -c 24); jq --arg p "$new" '.inbounds[0].users[0].password=$p' "$f" >"$f.tmp" && mv "$f.tmp" "$f"; jq --arg p "$new" '.password=$p' "$m" >"$m.tmp" && mv "$m.tmp" "$m";;
-        *) transaction_end; die 'Direct Tunnel 没有凭据可更改。'; return;; esac
+        vless|vless-ws) new=$(uuid) && jq --arg v "$new" '.inbounds[0].users[0].uuid=$v' "$f" >"$f.tmp" && mv "$f.tmp" "$f" && jq --arg v "$new" '.uuid=$v' "$m" >"$m.tmp" && mv "$m.tmp" "$m";;
+        tuic) new=$(uuid) && target=$(openssl rand -base64 18 | tr -d '=+/\n' | head -c 18) && jq --arg u "$new" --arg p "$target" '.inbounds[0].users[0].uuid=$u | .inbounds[0].users[0].password=$p' "$f" >"$f.tmp" && mv "$f.tmp" "$f" && jq --arg u "$new" --arg p "$target" '.uuid=$u | .password=$p' "$m" >"$m.tmp" && mv "$m.tmp" "$m";;
+        shadowsocks) new=$(openssl rand -base64 16 | tr -d '\n') && jq --arg p "$new" '.inbounds[0].password=$p' "$f" >"$f.tmp" && mv "$f.tmp" "$f" && jq --arg p "$new" '.password=$p' "$m" >"$m.tmp" && mv "$m.tmp" "$m";;
+        anytls|hysteria2|trojan) new=$(openssl rand -base64 24 | tr -d '=+/\n' | head -c 24) && jq --arg p "$new" '.inbounds[0].users[0].password=$p' "$f" >"$f.tmp" && mv "$f.tmp" "$f" && jq --arg p "$new" '.password=$p' "$m" >"$m.tmp" && mv "$m.tmp" "$m";;
+        *) transaction_end; die 'Direct Tunnel 没有凭据可更改。'; return;; esac || { rm -f "$f.tmp" "$m.tmp"; transaction_restore; transaction_end; die '凭据配置写入失败。'; return 1; }
       update_transaction "$n" && show_node "$n";;
    3) if [ "$type" = hysteria2 ]; then
         read -r -p '新范围（如 20000-20009，留空关闭）：' hop || { transaction_end; return 1; }
         valid_hop_range "$hop" "$old" "$n" || { transaction_end; die '范围无效、重叠或与监听端口冲突。'; return 1; }
         [ -z "$hop" ] || { IFS=- read -r hs he <<<"$hop"; hop="$((10#$hs))-$((10#$he))"; }
-        jq --arg h "$hop" '.hop=$h' "$m" >"$m.tmp" && mv "$m.tmp" "$m"
+        if ! { jq --arg h "$hop" '.hop=$h' "$m" >"$m.tmp" && mv "$m.tmp" "$m"; }; then
+          rm -f "$m.tmp"; transaction_restore; transaction_end; die '跳跃范围写入失败。'; return 1
+        fi
         update_transaction "$n" || return
-      elif [ "$type" = direct ]; then read -r -p '新目标主机/IP：' target; read -r -p '新目标端口：' target_port; [ -n "$target" ] && port "$target_port" || { transaction_end; die '目标无效。'; return; }; jq --arg h "$target" --argjson p "$target_port" '.inbounds[0].override_address=$h | .inbounds[0].override_port=$p' "$f" >"$f.tmp" && mv "$f.tmp" "$f"; jq --arg h "$target" --argjson p "$target_port" '.host=$h | .target_port=$p' "$m" >"$m.tmp" && mv "$m.tmp" "$m"; update_transaction "$n";
+      elif [ "$type" = direct ]; then
+        local old_host old_suffix new_suffix
+        read -r -p '新目标主机/IP：' target; read -r -p '新目标端口：' target_port
+        target=${target#[}; target=${target%]}
+        [ -n "$target" ] && port "$target_port" || { transaction_end; die '目标无效。'; return; }
+        old_host=$(jq -r '.host // empty' "$m"); old_suffix=$(jq -r '.landing_suffix // empty' "$m")
+        new_suffix=$old_suffix
+        if [ -n "$old_suffix" ] && [ -n "$old_host" ] && [ "$target" != "$old_host" ]; then
+          new_suffix=$(awk -v oh="$old_host" -v nh="$target" '
+            {
+              frag=""; q=$0
+              if (index(q,"#")>0) { frag=substr(q,index(q,"#")); q=substr(q,1,index(q,"#")-1) }
+              if (substr(q,1,1)=="?") {
+                n=split(substr(q,2),parts,"&"); out="?"
+                for (i=1;i<=n;i++) {
+                  eq=index(parts[i],"=")
+                  if (eq>0) {
+                    k=substr(parts[i],1,eq-1); v=substr(parts[i],eq+1)
+                    if ((k=="sni" || k=="peer" || k=="servername" || k=="host") && v==oh) parts[i]=k"="nh
+                  }
+                  out=(i==1 ? out parts[i] : out "&" parts[i])
+                }
+                q=out
+              }
+              print q frag
+            }' <<<"$old_suffix")
+          if [ "$new_suffix" != "$old_suffix" ]; then
+            echo '  提示：已将分享链接中匹配旧目标域名的 sni/host 参数同步更新为新目标。'
+          elif [[ "$old_suffix" =~ (^|[\?\&])(sni|peer|servername|host)= ]]; then
+            echo '  提示：分享链接中的 sni/host 参数与原目标不同，已保持不变；若已更换落地节点域名请核对客户端参数。'
+          fi
+        fi
+        if ! { jq --arg h "$target" --argjson p "$target_port" '.inbounds[0].override_address=$h | .inbounds[0].override_port=$p' "$f" >"$f.tmp" && mv "$f.tmp" "$f" && jq --arg h "$target" --argjson p "$target_port" --arg s "$new_suffix" '.host=$h | .target_port=$p | if has("landing_suffix") then .landing_suffix=$s else . end' "$m" >"$m.tmp" && mv "$m.tmp" "$m"; }; then
+          rm -f "$f.tmp" "$m.tmp"; transaction_restore; transaction_end; die '落地目标写入失败。'; return 1
+        fi
+        update_transaction "$n"
       elif [ "$type" = vless-ws ]; then
         new="/meruru-$(openssl rand -hex 12)"
-        jq --arg p "$new" '.inbounds[0].transport.path=$p' "$f" >"$f.tmp" && mv "$f.tmp" "$f"
-        jq --arg p "$new" '.path=$p' "$m" >"$m.tmp" && mv "$m.tmp" "$m"
+        if ! { jq --arg p "$new" '.inbounds[0].transport.path=$p' "$f" >"$f.tmp" && mv "$f.tmp" "$f" && jq --arg p "$new" '.path=$p' "$m" >"$m.tmp" && mv "$m.tmp" "$m"; }; then
+          rm -f "$f.tmp" "$m.tmp"; transaction_restore; transaction_end; die 'WebSocket 路径写入失败。'; return 1
+        fi
         update_transaction "$n" && show_node "$n"
       elif [ "$type" = vless ] || [ "$type" = anytls ]; then
         select_reality_sni || { transaction_end; return; }
-        jq --arg s "$DOMAIN" --argjson guarded "$(jq '(.guard_port//0)>0' "$m")" '.inbounds[0].tls.server_name=$s | if $guarded then .route.rules[1].domain=[$s] | .route.rules[1].override_address=$s else .inbounds[0].tls.reality.handshake.server=$s end' "$f" >"$f.tmp" && mv "$f.tmp" "$f"
-        jq --arg s "$DOMAIN" '.domain=$s' "$m" >"$m.tmp" && mv "$m.tmp" "$m"
+        if ! { jq --arg s "$DOMAIN" --argjson guarded "$(jq '(.guard_port//0)>0' "$m")" '.inbounds[0].tls.server_name=$s | if $guarded then .route.rules[1].domain=[$s] | .route.rules[1].override_address=$s else .inbounds[0].tls.reality.handshake.server=$s end' "$f" >"$f.tmp" && mv "$f.tmp" "$f" && jq --arg s "$DOMAIN" '.domain=$s' "$m" >"$m.tmp" && mv "$m.tmp" "$m"; }; then
+          rm -f "$f.tmp" "$m.tmp"; transaction_restore; transaction_end; die 'SNI 配置写入失败。'; return 1
+        fi
         update_transaction "$n" && show_node "$n"
       else transaction_end; die '无此选项。'; fi;;
    4) case "$type" in vless|anytls) guard_toggle "$n";;*) transaction_end; die '此节点不支持该功能。'; return 1;;esac;;
    *) transaction_end; return;; esac
 }
 uninstall_meruru() {
-  local m type p hop t failed=0 ledger_copy
+  local m type p hop t failed=0 ledger_copy confirm
   echo -e "${YEL}此操作将删除 MERURU 核心、所有节点、证书、元数据及 systemd 服务。${OFF}"
   read -r -p '确认卸载 meruru 及全部节点？[y/N] ' confirm; [[ "$confirm" =~ ^[Yy]$ ]] || { echo '已取消。'; return; }
   systemctl disable --now meruru.service || { die '节点服务未能停止，取消卸载。'; return 1; }
@@ -1837,35 +1882,49 @@ caddy_port_conflict() { # Ignore only TCP listeners owned by our running Caddy s
   [ -n "$listeners" ]
 }
 caddy_self_domain() {
-  local snapshot active=0 enabled=0 confirm backend proto p
+  local snapshot active=0 enabled=0 confirm backend proto p rollback_failed=0
+  CADDY_MUTATED=0
   if [ -f "$CADDY_DIR/site/index.html" ] && ! grep -Fq '<title>微光 ·' "$CADDY_DIR/site/index.html"; then
     read -r -p '已有自定义网页，继续配置并允许替换？[y/N] ' confirm
     [[ "$confirm" =~ ^[Yy]$ ]] || return 1
   fi
   snapshot=$(mktemp -d "$MERURU_HOME/.caddy-config-backup.XXXXXX") || return 1
-  if [ -d "$CADDY_DIR" ]; then cp -a "$CADDY_DIR" "$snapshot/original" || return 1; fi
+  if [ -d "$CADDY_DIR" ]; then cp -a "$CADDY_DIR" "$snapshot/original" || { rm -rf "$snapshot"; return 1; }; fi
   [ ! -f "$CADDY_SERVICE" ] || cp -p "$CADDY_SERVICE" "$snapshot/service"
   if [ -f "$MERURU_HOME/firewall-owned.tsv" ]; then cp "$MERURU_HOME/firewall-owned.tsv" "$snapshot/ledger"; else : >"$snapshot/ledger"; fi
   systemctl is-active --quiet meruru-caddy.service && active=1
   systemctl is-enabled --quiet meruru-caddy.service && enabled=1
   if caddy_configure_inner; then
     sleep 1
-    if systemctl is-active --quiet meruru-caddy.service; then echo "  配置前备份：$snapshot"; return 0; fi
+    if systemctl is-active --quiet meruru-caddy.service; then unset CADDY_MUTATED; echo "  配置前备份：$snapshot"; return 0; fi
   fi
+  if [ "${CADDY_MUTATED:-0}" = 0 ]; then
+    unset CADDY_MUTATED; rm -rf "$snapshot"; return 1
+  fi
+  unset CADDY_MUTATED
   systemctl stop meruru-caddy.service >/dev/null 2>&1 || true
   if [ -d "$CADDY_DIR" ]; then mv "$CADDY_DIR" "$snapshot/failed"; fi
   [ ! -d "$snapshot/original" ] || cp -a "$snapshot/original" "$CADDY_DIR"
   if [ -f "$snapshot/service" ]; then cp -p "$snapshot/service" "$CADDY_SERVICE"; else rm -f "$CADDY_SERVICE"; systemctl disable meruru-caddy.service >/dev/null 2>&1 || true; fi
   if [ -f "$MERURU_HOME/firewall-owned.tsv" ]; then
     awk 'FILENAME==ARGV[1]{seen[$0]=1;next}!seen[$0]' "$snapshot/ledger" "$MERURU_HOME/firewall-owned.tsv" >"$snapshot/new-rules"
-    cp "$snapshot/new-rules" "$MERURU_HOME/firewall-owned.tsv"
-    while IFS=$'\t' read -r backend proto p; do [ -z "$p" ] || firewall_close "$proto" "$p"; done <"$snapshot/new-rules"
+    while IFS=$'\t' read -r backend proto p; do
+      [ -z "$p" ] || firewall_close "$proto" "$p" || rollback_failed=1
+    done <"$snapshot/new-rules"
   fi
-  cp "$snapshot/ledger" "$MERURU_HOME/firewall-owned.tsv"
+  if [ "$rollback_failed" = 1 ]; then
+    echo "  提示：部分新增防火墙规则清理失败，保留当前规则记录以便后续重试。" >&2
+  else
+    cp "$snapshot/ledger" "$MERURU_HOME/firewall-owned.tsv" || rollback_failed=1
+  fi
   systemctl daemon-reload
   if [ "$enabled" = 1 ]; then systemctl enable meruru-caddy.service; else systemctl disable meruru-caddy.service >/dev/null 2>&1 || true; fi
   [ "$active" = 0 ] || systemctl start meruru-caddy.service
-  die "Caddy 配置未提交；页面、服务文件、元数据已恢复。备份：$snapshot"
+  if [ "$rollback_failed" = 1 ]; then
+    die "Caddy 配置未提交且防火墙回滚未完全成功，请检查规则与日志。备份：$snapshot"
+  else
+    die "Caddy 配置未提交；页面、服务文件、元数据已恢复。备份：$snapshot"
+  fi
 }
 caddy_configure_inner() { # A real HTTPS site on :443 becomes a coherent Reality handshake destination for a domain the user controls.
   local domain upstream email resolved public_raw mode old_domain staged backup m storage was_running=0
@@ -1906,6 +1965,7 @@ caddy_configure_inner() { # A real HTTPS site on :443 becomes a coherent Reality
     else storage="$CADDY_DIR/storage"; fi
   fi
   [[ "$storage" = /* && "$storage" != *[[:space:]]* ]] || { die 'Caddy 存储路径无效。'; return 1; }
+  CADDY_MUTATED=1
   mkdir -p "$storage" || return 1
   [ -f "$CADDY_DIR/ws-routes.caddy" ] || : >"$CADDY_DIR/ws-routes.caddy"
   [ "$mode" != 1 ] || write_wishwall || return 1
@@ -1992,7 +2052,7 @@ diagnose_hy2() {
         "$tool" -t nat -nvL PREROUTING 2>/dev/null | grep -F "dpt:${first}:${last}" || true
       else echo "$tool NAT：缺失  $hop → $p"; fi
     done
-    if command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q 'Status: active'; then ufw status | grep -E "${p}|${range}" || echo "UFW：未发现 $p 或 $hop 的可见放行规则"; fi
+    if command -v ufw >/dev/null && LC_ALL=C ufw status 2>/dev/null | grep -q 'Status: active'; then LC_ALL=C ufw status | grep -E "${p}|${range}" || echo "UFW：未发现 $p 或 $hop 的可见放行规则"; fi
     echo -e "${YEL}注意：Mihomo 的 ports=$hop 会忽略基础 port=$p；云厂商安全组必须放行 UDP $hop（不仅是 $p）。${OFF}"
   fi
   echo '最近服务日志：'; journalctl -u meruru.service -n 20 --no-pager
@@ -2221,6 +2281,13 @@ install_manager() {
   if [ "$(readlink -f "$source")" != "$(readlink -f "$target")" ]; then
     bash -n "$source" || return 1
     if [ -f "$target" ] && [ "$(sha256sum "$source" | awk '{print $1}')" != "$(sha256sum "$target" | awk '{print $1}')" ]; then
+      local src_ver dst_ver
+      src_ver=$(sed -n 's/^MERURU_VERSION=//p' "$source" | head -n1)
+      dst_ver=$(sed -n 's/^MERURU_VERSION=//p' "$target" | head -n1)
+      if [[ "$src_ver" =~ ^[0-9]+(\.[0-9]+)+$ && "$dst_ver" =~ ^[0-9]+(\.[0-9]+)+$ ]] && [ "$src_ver" != "$dst_ver" ] && [ "$(printf '%s\n' "$src_ver" "$dst_ver" | sort -V | head -n1)" = "$src_ver" ]; then
+        echo "  提示：当前运行脚本（$src_ver）低于已安装版本（$dst_ver），已跳过覆盖；如需回退请使用 meruru-rollback 或菜单 16 → 4。"
+        return 0
+      fi
       cp -p "$target" "$target.previous" || return 1
     fi
     bash -n "$source" && install -D -m 755 "$source" "$target" || { die '管理命令安装失败。'; return 1; }
@@ -2326,7 +2393,7 @@ verify_script_candidate() {
     "$MERURU_BIN" check -c "$MAIN" -C "$CONF" || { die '现有节点配置未通过检查，先修复配置或进入恢复模式再更新。'; return 1; }
   fi
 }
-launch_updated_manager() { exec bash "$MERURU_HOME/bin/manager"; }
+launch_updated_manager() { exec 9>&-; exec bash "$MERURU_HOME/bin/manager"; }
 update_manager() {
   local tmp target="$MERURU_HOME/bin/manager" version remote_hash current_hash
   tmp=$(mktemp "$MERURU_HOME/bin/.manager-update.XXXXXX") || return 1

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-set -euo pipefail
+set -o pipefail
 
 FILE="$(cd "$(dirname "$0")/.." && pwd)/meruru"
 TMPD=$(mktemp -d)
@@ -124,9 +124,9 @@ sni_normalize_host 'not-a-domain' >/dev/null 2>&1 && ng 'sni_normalize_host acce
   for i in $(seq 1 1005); do printf 'site%d.example.org\r\n' "$i"; done
 } >"$MERURU_HOME/cn-blocked-domains.txt"
 sni_reset_cache_flags
-sni_cn_reachability 'sub.blocked.example.com'; rc=$?
+rc=0; sni_cn_reachability 'sub.blocked.example.com' || rc=$?
 [ "$rc" = 1 ] && ! grep -q $'\r' "$MERURU_HOME/cn-blocked-domains.txt" && ok 'sni_cn_reachability awk matches CRLF-normalized parent' || ng "sni_cn_reachability rc=$rc"
-sni_cn_reachability 'clean.example.net'; rc=$?
+rc=0; sni_cn_reachability 'clean.example.net' || rc=$?
 [ "$rc" = 0 ] && ok 'sni_cn_reachability allows clean domain' || ng "sni_cn_reachability clean rc=$rc"
 
 echo '=== 4. SHA256 release verification ==='
@@ -155,7 +155,7 @@ SNI_LAST_RTT=12.5; SNI_LAST_TLS_MS=30.2; SNI_LAST_CHAIN=3; SNI_LAST_REDIRECT=
 sni_history_record 'a.edu' 'institution' 0 'ok' && [ "$(jq -r '."a.edu".passes' "$MERURU_HOME/sni-history.json")" = 1 ] \
   && ok 'sni_history_record writes real JSON' || ng 'sni_history_record failed'
 printf 'a.edu\t冷门可信\tinstitution\ttest\t2001:4860:4860::8888\t12.5\t2026-12-25T00:00:00Z\n' >"$MERURU_HOME/sni-candidates.tsv"
-rec=$(sni_recommended_rows | head -n 1 | cut -f1)
+rec=$(sni_recommended_rows | awk -F'\t' 'NR==1{print $1}')
 [ "$rec" = 'a.edu' ] && ok 'sni_recommended_rows handles IPv6 candidate' || ng "sni_recommended_rows got [$rec]"
 
 # Hot pool has zero unsupported brands & zero duplicates
@@ -259,7 +259,7 @@ echo '=== 10. ss -H -lntup column layout check (when ss exists) ==='
 if command -v ss >/dev/null 2>&1; then
   # Verify local address column is $5 when both -t and -u are used.
   grep -Fq 'awk '\''{print "  " $1, $5, $7}'\''' "$FILE" && ok 'system_doctor uses ss $5 column' || ng 'system_doctor ss column wrong'
-  sample_col=$(ss -H -lntu 2>/dev/null | head -n 1 | awk '{print $5}')
+  sample_col=$(ss -H -lntu 2>/dev/null | awk 'NR==1{print $5}')
   if [ -n "$sample_col" ]; then
     [[ "$sample_col" = *:* ]] && ok "ss -H -lntu col 5 is address ($sample_col)" || ng "ss -H -lntu col 5 unexpected ($sample_col)"
   fi

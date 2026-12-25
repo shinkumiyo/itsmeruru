@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  smoke-and-singbox-check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends jq shellcheck iproute2 openssl curl gawk dnsutils
+
+      - name: Run bash smoke tests
+        run: bash tests/smoke.sh
+
+      - name: Validate generated configs against latest sing-box
+        run: |
+          set -euo pipefail
+          META=$(curl -fsSL https://api.github.com/repos/SagerNet/sing-box/releases/latest)
+          URL=$(jq -r '[.assets[] | select(.name | endswith("linux-amd64.tar.gz"))][0].browser_download_url' <<<"$META")
+          DIGEST=$(jq -r '[.assets[] | select(.name | endswith("linux-amd64.tar.gz"))][0].digest' <<<"$META")
+          TMP=$(mktemp -d)
+          trap 'rm -rf "$TMP"' EXIT
+          curl -fL "$URL" -o "$TMP/sb.tar.gz"
+          EXPECTED=${DIGEST#sha256:}
+          ACTUAL=$(sha256sum "$TMP/sb.tar.gz" | awk '{print tolower($1)}')
+          test "$ACTUAL" = "$EXPECTED"
+          tar -xzf "$TMP/sb.tar.gz" -C "$TMP"
+          SB=$(find "$TMP" -type f -name sing-box | head -n 1)
+          chmod +x "$SB"
+          "$SB" version
+          mkdir -p "$TMP/conf"
+          jq -n '{
+            log: {level: "warn", timestamp: true},
+            outbounds: [{type: "direct", tag: "direct"}],
+            route: {auto_detect_interface: true, rules: [{ip_is_private: true, outbound: "direct"}], final: "direct"}
+          }' >"$TMP/config.json"
+          openssl req -x509 -newkey rsa:2048 -nodes -keyout "$TMP/t.key" -out "$TMP/t.crt" -days 1 -subj '/CN=meruru' >/dev/null 2>&1
+          KP=$("$SB" generate reality-keypair)
+          PK=$(awk '/PrivateKey/{print $2}' <<<"$KP")
+          SS_PW=$(openssl rand -base64 16 | tr -d '\n')
+          jq -n --arg pk "$PK" --arg crt "$TMP/t.crt" --arg key "$TMP/t.key" --arg ss "$SS_PW" '{
+            inbounds: [
+              {type:"vless",tag:"n-vless",listen:"::",listen_port:20001,users:[{uuid:"11111111-1111-4111-8111-111111111111",flow:"xtls-rprx-vision"}],tls:{enabled:true,server_name:"example.com",reality:{enabled:true,handshake:{server:"127.0.0.1",server_port:20011},private_key:$pk,short_id:["0123456789abcdef"]}}},
+              {type:"direct",tag:"n-vless-sni-guard",listen:"127.0.0.1",listen_port:20011,network:"tcp",override_address:"192.0.2.1",override_port:1},
+              {type:"anytls",tag:"n-anytls",listen:"::",listen_port:20002,users:[{password:"testpassword12345678"}],padding_scheme:["stop=8","0=30-30"],tls:{enabled:true,server_name:"example.com",reality:{enabled:true,handshake:{server:"example.com",server_port:443},private_key:$pk,short_id:["0123456789abcdef"]}}},
+              {type:"hysteria2",tag:"n-hy2",listen:"::",listen_port:20003,users:[{password:"testpassword12345678"}],tls:{enabled:true,certificate_path:$crt,key_path:$key}},
+              {type:"tuic",tag:"n-tuic",listen:"::",listen_port:20004,users:[{uuid:"22222222-2222-4222-8222-222222222222",password:"testpassword12345678"}],congestion_control:"bbr",zero_rtt_handshake:true,tls:{enabled:true,alpn:["h3"],certificate_path:$crt,key_path:$key}},
+              {type:"shadowsocks",tag:"n-ss",listen:"::",listen_port:20005,method:"2022-blake3-aes-128-gcm",password:$ss},
+              {type:"trojan",tag:"n-trojan",listen:"::",listen_port:20006,users:[{password:"testpassword12345678"}],tls:{enabled:true,server_name:"example.com",certificate_path:$crt,key_path:$key}},
+              {type:"vless",tag:"n-ws",listen:"127.0.0.1",listen_port:20007,users:[{uuid:"33333333-3333-4333-8333-333333333333"}],transport:{type:"ws",path:"/meruru-0123456789abcdef"}},
+              {type:"direct",tag:"n-direct",listen:"::",listen_port:20008,override_address:"1.1.1.1",override_port:443}
+            ],
+            route: {rules: [
+              {inbound:["n-vless-sni-guard"],action:"sniff",sniffer:["tls"],timeout:"3s"},
+              {inbound:["n-vless-sni-guard"],domain:["example.com"],action:"route",outbound:"direct",override_address:"example.com",override_port:443},
+              {inbound:["n-vless-sni-guard"],action:"reject"}
+            ]}
+          }' >"$TMP/conf/nodes.json"
+          "$SB" check -c "$TMP/config.json" -C "$TMP/conf"

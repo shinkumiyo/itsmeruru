@@ -47,12 +47,14 @@ wget -O /root/meruru https://raw.githubusercontent.com/shinkumiyo/itsmeruru/main
 - VPS 上的探测不能证明国内 SNI 可达。请从实际使用的国内网络测试建好的节点；浏览器能否打开网站也不能代替节点测试。列表中的旧候选不会在更新时自动删除。
 - SNI 的 RTT 为三次 TCP 建连中位数（使用 `curl` 内核建连耗时，排除 shell 启动开销）；TLS 建连耗时为单次测量（包含 TCP），并显示服务端发送的证书数量。HTTPS 探测兼容返回 403/404/405 的正常 TLS 1.3 + H2 站点。这些是独立指标，不代表国内端到端连接时延。
 - 冷门搜索支持多词城市/地区查询（OpenAlex 引号过滤），按 DNS 标签边界过滤垃圾域名，减少对 `essex`、`sloan`、`downloads` 等正规站点的误杀。
-- CDN 筛查包括 CNAME、响应头和 Cloudflare 公布的 IPv4 网段；网段数据不可用时保留旧候选并暂停判定。HTTP 跳转只显示目标主机，不跟随跳转替换 SNI。
-- 热门候选（可选）结合官方页面与网络归属资料更新：Apple、Google、Microsoft 使用网络范围，Tesla、Intel、NVIDIA、HP、Cisco 使用 RIPE 路由 ASN 证据（兼容字符串/数字 ASN）。路由归属不能证明 CDN 专属或禁止域前置，其他品牌暂不作归属保证。
+- SNI 探测优先 IPv4，无 IPv4 时回退 IPv6（均核对 Cloudflare 对应网段）。
+- CDN 筛查包括 CNAME、响应头和 Cloudflare 公布的 IPv4/IPv6 网段；网段数据不可用时保留旧候选并暂停判定。HTTP 跳转只显示目标主机，不跟随跳转替换 SNI。
+- 热门候选（可选）已精简为具备网络归属核验依据的品牌：Apple、Google、Microsoft 使用网络范围，Tesla、Intel、NVIDIA、HP、Cisco 使用 RIPE 路由 ASN 证据（兼容字符串/数字 ASN）。路由归属不能证明 CDN 专属或禁止域前置，其他品牌暂不作归属保证。
 - 回落过滤默认关闭，仅拒绝不匹配或缺失的明文 SNI；无法检查加密后的 HTTP Host，也不能完全防止利用相同 SNI 的回落流量。已有节点不会自动开启。
 - 节点配置包含密码和密钥，请妥善备份，不要公开上传。
 - 偷自己模式使用本机回环 HTTPS 验证并等待首次证书签发重试，避免 NAT 回环失败与不必要 CDN 误拦；仅在选择默认祝愿墙模式时提示覆盖自定义网页。
 - 防火墙自动清理仅针对新版记录的自有规则；旧版无归属记录的规则会保守保留，需自行检查整理。`ufw` 判定固定为英文输出环境；防火墙已卸载或停用时不会阻断节点删除与卸载。
 - 重新执行旧版安装脚本不会覆盖已安装的更高版本，需回退请使用 `meruru-rollback` 或菜单 **16 → 4**。
 - firewalld 分别更新运行和持久规则，避免全量重载影响端口跳跃；UFW 已有的等价规则不会被认领删除。
-- sing-box 与 Caddy 从各自官方 GitHub Releases 下载；本项目不是二者的官方项目。
+- sing-box 与 Caddy 从各自官方 GitHub Releases 下载并校验发布摘要（SHA256 / Caddy checksums.txt）；本项目不是二者的官方项目。
+- 偷自己域名校验优先核对 IPv4 A 记录，无公网 IPv4 时自动回退校验 IPv6 AAAA 记录。
